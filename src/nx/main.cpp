@@ -109,7 +109,8 @@ public:
     void BindClock(const GameTime& clock) noexcept {clock_=&clock;}
     bool PollEvents() override
     {
-        const int limit=hp2::nx::gameplayPresentation ? hp2::nx::userSettings.frameLimit:0;
+        const int requestedLimit=hp2::nx::gameplayPresentation ? hp2::nx::userSettings.frameLimit:0;
+        const int limit=hp2::nx::SoftwarePresentationLimit(requestedLimit,presentationVsync_);
         if(limit!=presentationLimit_.Limit()) {presentationLimit_.SetLimit(limit);presentationLimit_.Reset(FrameTime());}
         if(!appletMainLoop())return false;
         hp2::nx::UpdateDisplayRefresh();
@@ -281,6 +282,7 @@ public:
         // profile's 1280x720 preference must not enlarge a 1080p viewport again.
         graphics_.SetLogicalSize(width,height);
         graphics_.ConfigurePresentation(vsync);
+        presentationVsync_=vsync;
     }
 
 private:
@@ -366,6 +368,7 @@ private:
     std::array<u64,9> blockedButtons_{};
     std::size_t activePhysical_{};
     bool routingSplit_{};
+    bool presentationVsync_{true};
     std::array<Vibration,JOYSTICK_PORT_COUNT> vibration_{};
     const GameTime* clock_{};
     hp2::NativeRefreshClock refreshClock_;
