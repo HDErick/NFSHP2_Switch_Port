@@ -11,6 +11,7 @@ struct AudioStatistics {
     double decodeMilliseconds{},commandMilliseconds{},mixMilliseconds{},outputMilliseconds{};
     std::uint64_t buffers{},voiceBuffers{};
     std::uint32_t voicesPeak{};
+    std::uint64_t workerJobs{},workerWorkNanoseconds{},workerQueueNanoseconds{},workerPeakNanoseconds{},workerQueuePeak{};
 };
 class AudioDevice final {
 public:

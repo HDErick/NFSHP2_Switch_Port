@@ -4,6 +4,7 @@
 #include "display.hpp"
 #include "platform.hpp"
 #include "async_log.hpp"
+#include "performance_log.hpp"
 #include "control_layout.hpp"
 #include "controller_session.hpp"
 #include "config.hpp"
@@ -82,8 +83,8 @@ hp2::EcstasyVulkanOptions graphicsOptions()
 
 class SwitchApplicationHost final:public hp2::NativeApplicationHost {
 public:
-    SwitchApplicationHost(std::ostream& log,hp2::nx::PgoSession& profile)
-        :log_(log),profile_(profile),graphics_(graphicsOptions())
+    SwitchApplicationHost(std::ostream& log,hp2::nx::PgoSession& profile,hp2::nx::AsyncLog* logMetrics=nullptr)
+        :log_(log),profile_(profile),graphics_(graphicsOptions()),nativePerformance_(log),logMetrics_(logMetrics)
     {
         padConfigureInput(8,HidNpadStyleSet_NpadStandard);
         for(std::size_t i=0;i<8;++i)padInitialize(&pads_[i],static_cast<HidNpadIdType>(i));
@@ -102,6 +103,7 @@ public:
 
     ~SwitchApplicationHost() override
     {
+        nativePerformance_.Flush();
         FlushSlowFrames();
         hp2::platform::BindSessionSink(nullptr);languageJournal=nullptr;
         hp2::nx::controllerSupport=nullptr;hp2::nx::controllerSupportContext=nullptr;
@@ -167,11 +169,21 @@ public:
             log_<<"render.scenery_packets hits="<<sceneryPacketHits_
                 <<" misses="<<sceneryPacketMisses_<<" fallbacks="<<sceneryPacketFallbacks_<<std::endl;
             const auto audio=audio_.TakeStatistics();
-            const double frames=static_cast<double>(std::max<std::uint64_t>(captureFrames_,1));
-            log_<<"audio.backend_window decode_ms="<<audio.decodeMilliseconds/frames
+            const double frames=static_cast<double>(std::max<std::uint64_t>(backendPresentedFrames_,1));
+            log_<<"audio.backend_window accepted_frames="<<backendPresentedFrames_<<" poll_decode_ms="<<audio.decodeMilliseconds/frames
                 <<" commands_ms="<<audio.commandMilliseconds/frames<<" mix_ms="<<audio.mixMilliseconds/frames
                 <<" output_ms="<<audio.outputMilliseconds/frames<<" buffers="<<audio.buffers
-                <<" voices_peak="<<audio.voicesPeak<<" voice_buffers="<<audio.voiceBuffers<<std::endl;
+                <<" voices_peak="<<audio.voicesPeak<<" voice_buffers="<<audio.voiceBuffers
+                <<" worker_jobs="<<audio.workerJobs<<" worker_wall_total_ms="<<audio.workerWorkNanoseconds*1.e-6
+                <<" worker_queue_total_ms="<<audio.workerQueueNanoseconds*1.e-6<<" worker_peak_ms="<<audio.workerPeakNanoseconds*1.e-6
+                <<" worker_queue_peak="<<audio.workerQueuePeak<<" worker_overlaps_main=1"<<std::endl;
+            backendPresentedFrames_=0;
+            if(logMetrics_) {
+                const auto io=logMetrics_->TakeStatistics();
+                log_<<"log.performance bytes="<<io.bytes<<" batches="<<io.batches<<" writer_wall_total_ms="<<io.wallNanoseconds*1.e-6
+                    <<" writer_peak_ms="<<io.peakWallNanoseconds*1.e-6<<" dropped_bytes_total="<<io.droppedBytes
+                    <<" write_failed="<<logMetrics_->WriteFailed()<<" worker_low_priority=1"<<std::endl;
+            }
             captureFrames_=0;captureCommands_=0;captureInstances_=0;captureProjections_=0;
             sceneryPacketHits_=0;sceneryPacketMisses_=0;sceneryPacketFallbacks_=0;
         }
@@ -242,11 +254,13 @@ public:
         sceneryPacketHits_+=statistics.sceneryPacketHits;
         sceneryPacketMisses_+=statistics.sceneryPacketMisses;
         sceneryPacketFallbacks_+=statistics.sceneryPacketFallbacks;
+        if(statistics.presentAccepted) {++backendPresentedFrames_;nativePerformance_.Observe(statistics);}
     }
     bool TrySubmitPreparedFrame() override {
         const auto started=FrameTime();
         if(!graphics_.CanRenderPrepared() || !graphics_.RenderPrepared())return false;
         if(graphics_.LastFrameStatistics().presentAccepted) {captureStarted_=started;Presented(started);}
+        if(graphics_.LastFrameStatistics().presentAccepted) {++backendPresentedFrames_;nativePerformance_.Observe(graphics_.LastFrameStatistics());}
         return true;
     }
     void InvalidatePreparedFrame() noexcept override {graphics_.InvalidatePrepared();}
@@ -366,6 +380,9 @@ private:
     hp2::nx::PgoSession& profile_;
     hp2::EcstasyVulkanDevice graphics_;
     hp2::nx::AudioDevice audio_;
+    hp2::nx::NativePerformanceJournal nativePerformance_;
+    hp2::nx::AsyncLog* logMetrics_{};
+    std::uint64_t backendPresentedFrames_{};
     std::array<PadState,9> pads_{};
     std::array<hp2::platform::ControllerState,9> sources_{};
     std::array<u64,9> blockedButtons_{};
@@ -434,7 +451,13 @@ int main(int argc,char** argv)
            <<" draw_distance="<<hp2::nativeRenderSettings().drawDistanceScale
            <<" mirror_distance="<<hp2::nativeRenderSettings().mirrorDistanceScale
            <<" gpu_scenery_clip_max_strips="<<hp2::nativeGpuSceneryClipMaximumStrips<<std::endl;
+#ifdef HP2_DISABLE_DIAGNOSTICS
         SwitchApplicationHost host(log,profile);
+#else
+        SwitchApplicationHost host(log,profile,&log);
+        log<<"diagnostics.native schema=1 gpu_category_stride=61 max_gpu_segments=512 frame_budget_reference_uncapped_fps=120 "
+              "outlier_threshold_budget_multiplier=1.1 outlier_limit_per_window=16 gpu_times_from_completed_fence=1"<<std::endl;
+#endif
         hp2::ApplicationRuntime application(files,host,saves);
         host.BindClock(application.Clock());
         log<<"Initializing game"<<std::endl;

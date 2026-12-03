@@ -18,6 +18,7 @@
 #endif
 
 namespace hp2::nx {
+struct AsyncLogStatistics {std::uint64_t bytes{},batches{},wallNanoseconds{},peakWallNanoseconds{},droppedBytes{};};
 // The application only formats/enqueues bytes. All write/flush calls after
 // opening are owned by the low-priority worker. A full queue drops diagnostics
 // rather than waiting for SD I/O; shutdown drains the retained records.
@@ -48,6 +49,9 @@ class AsyncLog final:public std::ostream {
         bool IsOpen() const noexcept {return open_.load();}
         std::uint64_t DroppedBytes() const noexcept {return dropped_.load();}
         bool Failed() const noexcept {return failed_.load();}
+        AsyncLogStatistics TakeStatistics() noexcept {
+            return {written_.exchange(0),batches_.exchange(0),wall_.exchange(0),peakWall_.exchange(0),dropped_.load()};
+        }
     protected:
         int sync() override {Publish();return 0;}
         int_type overflow(int_type value) override {
@@ -103,10 +107,16 @@ class AsyncLog final:public std::ostream {
                         lost=pendingDropped_;pendingDropped_=0;stop=stopping_ && !size_;
                     }
                     // Never hold the queue mutex while a filesystem call can block.
+                    const auto started=std::chrono::steady_clock::now();
                     if(count)destination_->write(batch.data(),static_cast<std::streamsize>(count));
                     if(lost)*destination_<<"log.dropped bytes="<<lost<<'\n';
                     if(count || lost || stop)destination_->flush();
                     if(!*destination_)failed_=true;
+                    if(count || lost) {
+                        const auto elapsed=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count());
+                        written_+=count;++batches_;wall_+=elapsed;
+                        auto peak=peakWall_.load();while(elapsed>peak && !peakWall_.compare_exchange_weak(peak,elapsed)) {}
+                    }
                     if(stop)break;
                 }
             } catch(...) {failed_=true;}
@@ -122,6 +132,7 @@ class AsyncLog final:public std::ostream {
         std::ostream* destination_{};
         std::atomic<bool> open_{},failed_{};
         std::atomic<std::uint64_t> dropped_{};
+        std::atomic<std::uint64_t> written_{},batches_{},wall_{},peakWall_{};
         bool stopping_{};
     } buffer_;
 public:
@@ -135,5 +146,6 @@ public:
     bool is_open() const noexcept {return buffer_.IsOpen();}
     std::uint64_t DroppedBytes() const noexcept {return buffer_.DroppedBytes();}
     bool WriteFailed() const noexcept {return buffer_.Failed();}
+    AsyncLogStatistics TakeStatistics() noexcept {return buffer_.TakeStatistics();}
 };
 }

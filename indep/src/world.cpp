@@ -612,7 +612,8 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     const auto subPhase=[&](int index) {
         if(!profile)return;
         const auto now=ProfileClock::now();
-        worldCollisionSubPhaseMs[index]+=std::chrono::duration<double,std::milli>(now-subStart).count();
+        const auto elapsedPhase=std::chrono::duration<double,std::milli>(now-subStart).count();
+        worldCollisionSubPhaseMs[index]+=elapsedPhase;profile->collisionPhasesMs[index]+=elapsedPhase;
         subStart=now;
     };
     for (int32_t index = 0; index < world->totalCars; ++index)

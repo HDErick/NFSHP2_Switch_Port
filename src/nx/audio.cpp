@@ -536,7 +536,11 @@ WorldAudioResult AudioDevice::Pump()
 AudioStatistics AudioDevice::TakeStatistics() noexcept
 {
     if(!state_)return {};
-    auto result=state_->statistics;state_->statistics={};return result;
+    auto result=state_->statistics;state_->statistics={};
+    const auto worker=state_->decoder.TakeStatistics();
+    result.workerJobs=worker.jobs;result.workerWorkNanoseconds=worker.workNanoseconds;
+    result.workerQueueNanoseconds=worker.queueNanoseconds;result.workerPeakNanoseconds=worker.peakWorkNanoseconds;
+    result.workerQueuePeak=worker.queuedPeak;return result;
 }
 
 WorldAudioResult AudioDevice::Close()

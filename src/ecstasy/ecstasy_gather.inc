@@ -169,6 +169,8 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
     };
     const auto appendBatch=[&](const VkDrawBatch& batch) {
         if(!batches.empty() && batch.Continues(batches.back())) {
+            if constexpr(platform::nativeDiagnosticsEnabled)if(batches.back().diagnosticCategory!=batch.diagnosticCategory)
+                batches.back().diagnosticCategory=NativeRenderCategory::Other;
             batches.back().count+=batch.count;
             batches.back().nativeSpanCount+=batch.nativeSpanCount;
         } else batches.push_back(batch);
@@ -460,6 +462,17 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         Require(elementIndices.size()<=std::numeric_limits<std::uint32_t>::max(),
             "Vulkan frame index count exceeds32-bit draw range");
         VkDrawBatch batch;batch.indexed=true;batch.cachedOpaqueScenery=draw.cachedOpaqueScenery;
+        if constexpr(platform::nativeDiagnosticsEnabled) {
+            if(draw.carShadow!=EcstasyCarShadow::None)
+                batch.diagnosticCategory=static_cast<std::size_t>(draw.carShadow)==1 ? NativeRenderCategory::SunShadows:NativeRenderCategory::RoadShadows;
+            else if(draw.cachedOpaqueScenery)batch.diagnosticCategory=NativeRenderCategory::Scenery;
+            else if(reflection)batch.diagnosticCategory=NativeRenderCategory::Reflections;
+            else if(specular)batch.diagnosticCategory=NativeRenderCategory::Specular;
+            else if(particle)batch.diagnosticCategory=NativeRenderCategory::Particles;
+            else if(draw.kind==EcstasyDrawKind::SolidStrip)batch.diagnosticCategory=NativeRenderCategory::Solids;
+            else if(draw.kind==EcstasyDrawKind::WorldStrip || draw.kind==EcstasyDrawKind::WorldPolygon)batch.diagnosticCategory=NativeRenderCategory::World;
+            else if(ui)batch.diagnosticCategory=NativeRenderCategory::Ui;
+        }
         batch.first=static_cast<std::uint32_t>(elementIndices.size());batch.texture=textureIndex;
         // AttachMicroCode's TME/primitive controls feed the solid VU
         // templates; UI and immediate particle packets have independent PRIM.

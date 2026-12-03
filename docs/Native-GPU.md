@@ -73,6 +73,8 @@ pipeline compilation and no Vulkan pipeline-cache dependency.
 
 The [native optimization audit](Native-GPU-Optimization-Audit.md) records the
 four reference ports, the applied changes, and remaining experiments.
+The [Switch 2 diagnostic guide](Switch2-Performance-Diagnostics.md) documents
+the temporary CPU/GPU logging build and how to collect comparable race runs.
 
 ## Implementation and validation
 

@@ -256,6 +256,8 @@ typedef struct WorldStepProfile {
     double thinkingMs, driveMs, collisionMs, effectsMs, finishMs;
     double interactionsMs, feedbackMs, particlesMs, surfaceEffectsMs;
     uint64_t sampledSteps, copSamples, nearbyCopSamples, particleSamples, emitterSamples;
+    double collisionPhasesMs[4];
+    uint64_t physicsSteps, carSamples;
 } WorldStepProfile;
 WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed, WorldStepProfile* profile);
 CollisionSystemResult worldServicesAdvanceParticipants(struct CollisionSystem* system, float elapsed);

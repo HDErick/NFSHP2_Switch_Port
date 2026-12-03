@@ -7,6 +7,7 @@
 #ifdef __cplusplus
 #include "indep/inc/Timer.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
+#include "indep/inc/NativeRenderDiagnostics.hpp"
 #include <array>
 #include <deque>
 #include <memory>
@@ -1272,6 +1273,7 @@ struct EcstasyVulkanGpuProfile {
 };
 
 struct EcstasyVulkanFrameStatistics {
+    NativeRenderDiagnosticFrame nativeDiagnostics;
     double gatherMilliseconds{},fenceWaitMilliseconds{},recordSubmitMilliseconds{},presentMilliseconds{};
     double gpuMilliseconds{};
     EcstasyVulkanRenderProfile renderProfile;

@@ -990,6 +990,7 @@ struct VkNativeTransformKeyHash {
 };
 
 struct VkDrawBatch {
+    NativeRenderCategory diagnosticCategory{NativeRenderCategory::Other};
     std::uint32_t first{},count{};
     bool indexed{};
     bool cachedOpaqueScenery{};

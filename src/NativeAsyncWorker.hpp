@@ -1,6 +1,9 @@
 #pragma once
 
 #include <condition_variable>
+#include <chrono>
+#include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -18,6 +21,12 @@ namespace hp2 {
 // joins the active job before any owning device can be destroyed.
 class NativeAsyncWorker final {
 public:
+    struct Statistics {
+        std::uint64_t jobs{},workNanoseconds{},queueNanoseconds{},peakWorkNanoseconds{},queuedPeak{};
+    };
+    Statistics TakeStatistics() {
+        std::lock_guard<std::mutex> lock(mutex_);auto result=statistics_;statistics_={};return result;
+    }
     explicit NativeAsyncWorker(void (*configure)()=nullptr)
         :configure_(configure) {
 #ifdef __SWITCH__
@@ -51,7 +60,20 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if(stopping_)throw std::runtime_error("Decode worker is closed");
+#ifdef HP2_DISABLE_DIAGNOSTICS
             jobs_.emplace_back([task=std::move(task)]() mutable {task();});
+#else
+            const auto enqueued=std::chrono::steady_clock::now();
+            jobs_.emplace_back([this,enqueued,task=std::move(task)]() mutable {
+                const auto started=std::chrono::steady_clock::now();task();
+                const auto finished=std::chrono::steady_clock::now();
+                const auto work=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished-started).count());
+                const auto queued=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(started-enqueued).count());
+                std::lock_guard<std::mutex> update(mutex_);++statistics_.jobs;statistics_.workNanoseconds+=work;
+                statistics_.queueNanoseconds+=queued;statistics_.peakWorkNanoseconds=std::max(statistics_.peakWorkNanoseconds,work);
+            });
+            statistics_.queuedPeak=std::max(statistics_.queuedPeak,static_cast<std::uint64_t>(jobs_.size()));
+#endif
         }
         wake_.notify_one();
         return result;
@@ -86,6 +108,7 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_;
     std::deque<std::packaged_task<void()>> jobs_;
+    Statistics statistics_;
     bool stopping_{};
     void (*configure_)(){};
 #ifdef __SWITCH__

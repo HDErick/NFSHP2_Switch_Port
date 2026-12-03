@@ -248,6 +248,9 @@ struct ApplicationRuntime::Storage {
     NativeFrameTiming::Clock::time_point slowLastPresent{};
     float slowLastDrawDistance{nativeRenderSettings().drawDistanceScale};
     std::uint64_t lastSlowGpuFrame{};
+    NativePerformanceHistogram budgetIntervals,budgetCpu,budgetGpu,budgetWait;
+    std::uint64_t lastBudgetGpu{},budgetOutlierLines{};
+    int budgetCap{-1};
     NativeFrameTiming::Clock::time_point lastAcceptedPresent{};
     std::uint64_t presentsOver33ms{},presentsOver50ms{};
     double longestPresentIntervalMs{};
@@ -980,6 +983,7 @@ bool ApplicationRuntime::Tick()
                         const double collisionBefore=s.worldProfile.collisionMs,thinkBefore=s.worldProfile.thinkingMs,
                             effectsBefore=s.worldProfile.effectsMs;
                         const auto stepResult=worldDoTimestep(simulation,worldElapsed,platform::nativeDiagnosticsEnabled ? &s.worldProfile:nullptr);
+                        if constexpr(platform::nativeDiagnosticsEnabled) {++s.worldProfile.physicsSteps;s.worldProfile.carSamples+=simulation->world->totalCars;}
                         s.slowFrame.collisionMs+=s.worldProfile.collisionMs-collisionBefore;
                         s.slowFrame.thinkMs+=s.worldProfile.thinkingMs-thinkBefore;
                         s.slowFrame.effectsMs+=s.worldProfile.effectsMs-effectsBefore;
@@ -1296,6 +1300,20 @@ bool ApplicationRuntime::Tick()
                 static_cast<unsigned long long>(s.renderCachedSceneryStrips),
                 static_cast<unsigned long long>(s.renderSceneryPipelineHits));
             s.host.RecordSessionEvent("render.timing_window",detail);
+            if(renderTiming.nativeDiagnostics.enabled) {
+                std::snprintf(detail,sizeof(detail),
+                    "cap=%d reference_budget_ms=%.3f interval_samples=%llu interval_mean_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f peak_ms=%.3f over_budget_5pct=%llu "
+                    "cpu_work_estimate_ms=%.3f cpu_work_p95_ms=%.3f cpu_over_budget=%llu gpu_ms=%.3f gpu_p95_ms=%.3f gpu_over_budget=%llu "
+                    "intentional_wait_ms=%.3f outlier_lines=%llu cpu_includes_capture=1 worker_times_overlap=1",
+                    s.budgetCap,nativeDiagnosticBudget(s.budgetCap),static_cast<unsigned long long>(s.budgetIntervals.count),
+                    s.budgetIntervals.Mean(),s.budgetIntervals.Quantile(.5),s.budgetIntervals.Quantile(.95),s.budgetIntervals.Quantile(.99),
+                    s.budgetIntervals.maximum,static_cast<unsigned long long>(s.budgetIntervals.overBudget),
+                    s.budgetCpu.Mean(),s.budgetCpu.Quantile(.95),static_cast<unsigned long long>(s.budgetCpu.overBudget),
+                    s.budgetGpu.Mean(),s.budgetGpu.Quantile(.95),static_cast<unsigned long long>(s.budgetGpu.overBudget),
+                    s.budgetWait.Mean(),static_cast<unsigned long long>(std::min<std::uint64_t>(16,s.budgetOutlierLines)));
+                s.host.RecordSessionEvent("render.budget_window",detail);
+                s.budgetIntervals={};s.budgetCpu={};s.budgetGpu={};s.budgetWait={};s.budgetOutlierLines=0;
+            }
             const auto milliseconds=[](std::uint64_t ns){return static_cast<double>(ns)*1.0e-6;};
             std::snprintf(detail,sizeof(detail),
                 "world_loop=%d scenario=%d world_steps=%llu world_ms=%.3f world_step_peak_ms=%.3f "
@@ -1314,6 +1332,17 @@ bool ApplicationRuntime::Tick()
                 s.longestPresentIntervalMs,static_cast<unsigned long long>(s.presentsOver33ms),
                 static_cast<unsigned long long>(s.presentsOver50ms));
             s.host.RecordSessionEvent("render.phase_window",detail);
+            if(renderTiming.nativeDiagnostics.enabled) {
+                std::snprintf(detail,sizeof(detail),
+                    "steps=%llu active_cars_avg=%.2f pre_step_ms=%.3f participants_ms=%.3f solve_ms=%.3f post_step_ms=%.3f "
+                    "ai_think_ms=%.3f driving_ms=%.3f per_present=1 collision_total_includes_vehicle_physics=1",
+                    static_cast<unsigned long long>(s.worldProfile.physicsSteps),
+                    s.worldProfile.carSamples/static_cast<double>(std::max<std::uint64_t>(1,s.worldProfile.physicsSteps)),
+                    s.worldProfile.collisionPhasesMs[0]/count,s.worldProfile.collisionPhasesMs[1]/count,
+                    s.worldProfile.collisionPhasesMs[2]/count,s.worldProfile.collisionPhasesMs[3]/count,
+                    s.worldProfile.thinkingMs/count,s.worldProfile.driveMs/count);
+                s.host.RecordSessionEvent("physics.detail_window",detail);
+            }
             const auto effectSteps=static_cast<double>(std::max<std::uint64_t>(1,s.worldProfile.sampledSteps));
             std::snprintf(detail,sizeof(detail),
                 "scenario=%d fps=%.2f interactions_ms=%.3f feedback_ms=%.3f particles_ms=%.3f surface_effects_ms=%.3f "
@@ -1446,7 +1475,23 @@ bool ApplicationRuntime::Tick()
         const auto& slow=s.slowFrame;const auto& profile=renderTiming.renderProfile;
         const auto& phases=profile.submitPhaseMilliseconds;
         const bool qualityChanged=frameDrawDistance!=s.slowLastDrawDistance || frameDrawDistance!=nativeRenderSettings().drawDistanceScale;
-        if(interval>50.0) {
+        double diagnosticBudget=1000.0/30.0;
+#ifdef __SWITCH__
+        diagnosticBudget=nativeDiagnosticBudget(nx::userSettings.frameLimit);
+        if(renderTiming.nativeDiagnostics.enabled) {
+            if(s.budgetCap!=nx::userSettings.frameLimit) {
+                s.budgetCap=nx::userSettings.frameLimit;s.budgetIntervals={};s.budgetCpu={};s.budgetGpu={};s.budgetWait={};s.budgetOutlierLines=0;
+            }
+            if(interval>0)s.budgetIntervals.Observe(interval,diagnosticBudget*1.05);
+            s.budgetCpu.Observe(updateMs+renderTiming.gatherMilliseconds+renderTiming.recordSubmitMilliseconds,diagnosticBudget);
+            s.budgetWait.Observe(ms(slow.wait),diagnosticBudget);
+            if(renderTiming.gpuTimeAvailable && renderTiming.completedGpuFrame!=s.lastBudgetGpu) {
+                s.lastBudgetGpu=renderTiming.completedGpuFrame;s.budgetGpu.Observe(renderTiming.gpuMilliseconds,diagnosticBudget);
+            }
+        }
+#endif
+        const auto threshold=renderTiming.nativeDiagnostics.enabled ? diagnosticBudget*1.1:50.0;
+        if(interval>threshold && (!renderTiming.nativeDiagnostics.enabled || s.budgetOutlierLines++<16)) {
             std::snprintf(slowDetail,sizeof(slowDetail),
                 "frame=%llu loop=%d scenario=%d in_game=%d interval_ms=%.3f tick_ms=%.3f outside_tick_ms=%.3f "
                 "update_ms=%.3f capture_ms=%.3f seal_ms=%.3f logical_updates=%llu captures=%llu "
@@ -1478,7 +1523,7 @@ bool ApplicationRuntime::Tick()
         // A previous frame's GPU duration is available only after its fence.
         // Keep that submission ID explicit; never label it as this CPU frame.
         char gpuDetail[192]{};
-        if(renderTiming.gpuTimeAvailable && renderTiming.gpuMilliseconds>50.0 && renderTiming.completedGpuFrame!=s.lastSlowGpuFrame) {
+        if(renderTiming.gpuTimeAvailable && renderTiming.gpuMilliseconds>std::max(50.0,diagnosticBudget*1.1) && renderTiming.completedGpuFrame!=s.lastSlowGpuFrame) {
             std::snprintf(gpuDetail,sizeof(gpuDetail),"frame=%llu gpu_ms=%.3f observed_at_frame=%llu",
                 static_cast<unsigned long long>(renderTiming.completedGpuFrame),renderTiming.gpuMilliseconds,
                 static_cast<unsigned long long>(renderTiming.submittedFrame));

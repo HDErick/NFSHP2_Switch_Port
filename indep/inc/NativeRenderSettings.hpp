@@ -66,6 +66,7 @@ inline NativeSceneQuality nativeSceneQualityStorage=switchSceneQuality;
 inline NativeSceneQuality nativeSceneQualityStorage=upstreamSceneQuality;
 #endif
 inline const NativeSceneQuality& nativeSceneQuality() noexcept {return nativeSceneQualityStorage;}
+inline bool nativeRoundRobinEnvironmentFaces() noexcept {return nativeSceneQuality().reducedOpponents;}
 inline bool configureNativeFrameLimitQuality(int limit) noexcept {
 #ifdef __SWITCH2__
     const bool reduced=limit==120 || limit==0;

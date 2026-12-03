@@ -30,6 +30,11 @@ int main()
     queued.wait();
     release.set_value();stop.join();
     assert(active.get()==19 && unwanted==0);
+#ifndef HP2_DISABLE_DIAGNOSTICS
+    const auto statistics=worker.TakeStatistics();
+    assert(statistics.jobs==3 && statistics.queuedPeak>=1 && statistics.peakWorkNanoseconds>0);
+    assert(worker.TakeStatistics().jobs==0);
+#endif
     bool cancelled=false;
     try {queued.get();}catch(const std::future_error&) {cancelled=true;}
     assert(cancelled);

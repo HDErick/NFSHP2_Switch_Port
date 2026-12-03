@@ -32,21 +32,25 @@ int main() {
     assert(nativeRenderSettings().drawDistanceScale==1 && !nativeSceneQuality().reducedOpponents);
     for(int limit : {30,60,75,90})assert(!configureNativeFrameLimitQuality(limit));
     assert(configureNativeFrameLimitQuality(120));
+    assert(nativeRoundRobinEnvironmentFaces());
     assert(nativeSceneQuality().reducedOpponents && nativeSceneQuality().vehicleLod==1.75f);
     assert(nativeSceneQuality().sceneryLod==1 && nativeSceneQuality().nearDetailEnter==35);
     assert(nativeRenderSettings().drawDistanceScale==1 && nativeRenderSettings().mirrorDistanceScale==.5f);
     assert(nativeVehicleVisibilityDistanceScale(3)==1.0f);
     assert(!configureNativeFrameLimitQuality(0));
     assert(configureNativeFrameLimitQuality(60));
+    assert(!nativeRoundRobinEnvironmentFaces());
     assert(nativeSceneQuality().sceneryLod==3 && nativeSceneQuality().vehicleLod==2.5f);
     assert(nativeSceneQuality().nearDetailEnter==125 && nativeSceneQuality().nearDetailExit==165);
     assert(nativeRenderSettings().drawDistanceScale==1 && nativeRenderSettings().mirrorDistanceScale==1);
     assert(configureNativeFrameLimitQuality(0));
+    assert(nativeRoundRobinEnvironmentFaces());
     assert(configureNativeFrameLimitQuality(90));
 #else
     for(int limit : {0,30,60,120})assert(!configureNativeFrameLimitQuality(limit));
     assert(nativeSceneQuality().reducedOpponents && nativeSceneQuality().vehicleLod==1.75f);
     assert(nativeRenderSettings().drawDistanceScale==.3f && nativeRenderSettings().mirrorDistanceScale==.5f);
+    assert(nativeRoundRobinEnvironmentFaces());
 #endif
     const auto savedDistance=nativeRenderSettingsStorage;
     nativeRenderSettingsStorage={0.3f,0.5f};

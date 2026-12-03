@@ -9,6 +9,16 @@ namespace nativeDk {
 #include "native_dk_shaders.inc"
 constexpr std::uint32_t DkDescriptorCount=16384;
 constexpr std::uint32_t DkSamplerCount=4096;
+constexpr std::size_t DkDiagnosticSegments=512,DkTimestampBytes=(DkDiagnosticSegments+5)*32;
+class NativeDkDiagnosticTimer {
+    using Clock=std::chrono::steady_clock;
+    double* output_{};Clock::time_point start_{};
+public:
+    explicit NativeDkDiagnosticTimer(double& output):output_(platform::nativeDiagnosticsEnabled ? &output:nullptr) {
+        if(output_)start_=Clock::now();
+    }
+    ~NativeDkDiagnosticTimer() {if(output_)*output_+=std::chrono::duration<double,std::milli>(Clock::now()-start_).count();}
+};
 std::uint32_t dkAligned(std::size_t size,std::uint32_t alignment=DK_MEMBLOCK_ALIGNMENT)
 {
     Require(size<=UINT32_MAX-alignment,"Native GPU allocation exceeds its addressable extent");
@@ -36,12 +46,15 @@ struct NativeDkMemory {
         Require(offset<=size && bytes<=size-offset,"Native CPU write exceeds GPU allocation");
         if(cpuCached)dirty.Include(static_cast<std::uint32_t>(offset),static_cast<std::uint32_t>(bytes));
     }
-    void Publish() {
+    std::uint32_t Publish() {
         if(!dirty.Empty()) {
+            const auto bytes=dirty.last-dirty.first;
             Require(dkMemBlockFlushCpuCache(block,dirty.first,dirty.last-dirty.first)==DkResult_Success,
                 "Cannot publish native cached GPU upload");
             dirty.Clear();
+            return bytes;
         }
+        return 0;
     }
 };
 struct NativeDkSurface {
@@ -114,6 +127,14 @@ struct EcstasyVulkanDevice::Storage {
     double completedGpuMilliseconds{};
     std::uint64_t completedGpuFrame{};
     bool completedGpuTimeValid{};
+    struct DiagnosticSegment {std::uint16_t begin{},end{};std::uint8_t category{};std::int8_t target{-1};};
+    std::array<DiagnosticSegment,DkDiagnosticSegments> diagnosticSegments{};
+    std::size_t diagnosticSegmentCount{},diagnosticStampCount{};
+    bool diagnosticGpuActive{},diagnosticGpuTruncated{},diagnosticCpuActive{};
+    std::size_t diagnosticCpuCategory{nativeRenderCategoryCount};
+    int diagnosticCpuTarget{-1};
+    std::chrono::steady_clock::time_point diagnosticCpuStarted{};
+    NativeRenderDiagnosticFrame completedDiagnostic;
     std::unique_ptr<NativeDkMemory> vertices,indices,glyphs,uniforms;
     NativeDkShader vertexShader,fragmentShader;
     std::array<NativeDkShader,dkFragmentVariantCount> fragmentVariants;
@@ -191,7 +212,7 @@ struct EcstasyVulkanDevice::Storage {
             MoreCommands(this,commands,4u<<20);
             descriptors.Allocate(device,DkDescriptorCount*sizeof(DkImageDescriptor)+DkSamplerCount*sizeof(DkSamplerDescriptor),
                 DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
-            timestamps.Allocate(device,64,DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+            timestamps.Allocate(device,DkTimestampBytes,DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
             InitializeShaders();
             constexpr std::uint32_t geometryBudget=64u<<20;
             residentGeometry.Configure(geometryBudget/VkResidentGeometryCache::SlotBytes);
@@ -269,6 +290,7 @@ struct EcstasyVulkanDevice::Storage {
         surface->memory.Allocate(device,dkImageLayoutGetSize(&layout),DkMemBlockFlags_GpuCached|DkMemBlockFlags_Image);
         dkImageInitialize(&surface->image,&layout,surface->memory.block,0);
         surface->slot=ImageSlot();auto view=surface->View();view.mipLevelCount=levels;
+        if constexpr(platform::nativeDiagnosticsEnabled) {++statistics.nativeDiagnostics.allocations;statistics.nativeDiagnostics.allocationBytes+=surface->memory.size;}
         auto* descriptor=static_cast<DkImageDescriptor*>(descriptors.Cpu())+surface->slot;
         dkImageDescriptorInitialize(descriptor,&view,false,false);descriptorsDirty=true;return surface;
     }
@@ -304,14 +326,16 @@ struct EcstasyVulkanDevice::Storage {
     }
     void Wait() {
         if(pending) {
+            const auto waitStarted=std::chrono::steady_clock::now();
             if(dkQueueIsInErrorState(queue) || dkFenceWait(&fence,5'000'000'000ll)!=DkResult_Success) {
                 Fault("GPU completion","Native queue failed or did not finish within five seconds");
                 throw std::runtime_error("Native GPU completion failed; see NFSHP2_native_error.txt");
             }
+            statistics.fenceWaitMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-waitStarted).count();
             const auto* report=static_cast<const std::uint64_t*>(timestamps.Cpu());
             completedGpuTimeValid=report[5]>=report[1];
             if(completedGpuTimeValid)completedGpuMilliseconds=static_cast<double>(dkTimestampToNs(report[5]-report[1]))/1'000'000.0;
-            completedGpuFrame=nextSubmission;pending=false;PublishDepth();
+            completedGpuFrame=nextSubmission;pending=false;DiagnosticCollect();PublishDepth();
         }
     }
     void Begin() {
@@ -330,6 +354,7 @@ struct EcstasyVulkanDevice::Storage {
             if(stagingPage==staging.size()) {
                 auto memory=std::make_unique<NativeDkMemory>();
                 memory->Allocate(device,std::max<std::uint32_t>(reserved,4u<<20),DkMemBlockFlags_CpuCached|DkMemBlockFlags_GpuCached);
+                if constexpr(platform::nativeDiagnosticsEnabled) {++statistics.nativeDiagnostics.allocations;statistics.nativeDiagnostics.allocationBytes+=memory->size;}
                 staging.push_back(std::move(memory));
             }
             auto& memory=*staging[stagingPage];
@@ -337,6 +362,7 @@ struct EcstasyVulkanDevice::Storage {
                 const auto offset=stagingOffset;stagingOffset+=reserved;
                 if(size)std::memcpy(static_cast<unsigned char*>(memory.Cpu())+offset,bytes,size);
                 memory.Written(offset,size);
+                if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.uploadBytes+=size;
                 return {&memory,offset};
             }
             ++stagingPage;stagingOffset=0;
@@ -345,8 +371,12 @@ struct EcstasyVulkanDevice::Storage {
     void Buffer(std::unique_ptr<NativeDkMemory>& buffer,const void* data,std::size_t bytes) {
         if(!buffer || buffer->size<bytes) {
             buffer=std::make_unique<NativeDkMemory>();buffer->Allocate(device,std::max<std::size_t>(bytes,256),DkMemBlockFlags_CpuCached|DkMemBlockFlags_GpuCached);
+            if constexpr(platform::nativeDiagnosticsEnabled) {++statistics.nativeDiagnostics.allocations;statistics.nativeDiagnostics.allocationBytes+=buffer->size;}
         }
-        if(bytes && data) {std::memcpy(buffer->Cpu(),data,bytes);buffer->Written(0,bytes);}
+        if(bytes && data) {
+            std::memcpy(buffer->Cpu(),data,bytes);buffer->Written(0,bytes);
+            if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.uploadBytes+=bytes;
+        }
     }
     NativeDkTarget& Target(std::int32_t id,std::uint32_t width,std::uint32_t height) {
         auto& target=renderedTargets[id];
@@ -359,6 +389,8 @@ struct EcstasyVulkanDevice::Storage {
         return target;
     }
     void UploadTexture(const TextureInfo& texture,std::size_t index,bool repeatedPadding) {
+        NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuTextureMs);
+        DiagnosticCategory(NativeRenderCategory::Copies);
         const auto* wire=texture.descriptor->authoredRecord;
         const auto levels=static_cast<std::uint32_t>(wire[0x6e])+1u;
         Require(levels<=7 && wire[0x70]<=5,"Native texture mip/filter metadata is invalid");
@@ -432,9 +464,23 @@ struct EcstasyVulkanDevice::Storage {
     void RecordDepth(const EcstasyFrame&);
     void PlanHistory();
     void PublishUploads() {
-        for(auto* buffer:{vertices.get(),indices.get(),glyphs.get(),uniforms.get(),&residentVertices,&residentIndices})
-            if(buffer)buffer->Publish();
-        for(auto& page:staging)page->Publish();
+        NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuFlushMs);
+        const auto publish=[&](NativeDkMemory& buffer) {
+            const auto bytes=buffer.Publish();
+            if constexpr(platform::nativeDiagnosticsEnabled)if(bytes) {
+                statistics.nativeDiagnostics.flushBytes+=bytes;++statistics.nativeDiagnostics.flushCalls;
+            }
+        };
+        for(auto* buffer:{vertices.get(),indices.get(),glyphs.get(),uniforms.get(),&residentVertices,&residentIndices})if(buffer)publish(*buffer);
+        for(auto& page:staging)publish(*page);
+    }
+    void DiagnosticStart();
+    void DiagnosticCategory(NativeRenderCategory category,int target=-1);
+    void DiagnosticEnd();
+    void DiagnosticCollect();
+    void DiagnosticMemory();
+    void DiagnosticBind(NativeRenderBind bind,std::uint64_t count=1) {
+        if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.binds[static_cast<std::size_t>(bind)]+=count;
     }
     void PublishDepth();
     bool Render(EcstasyFrame*);
@@ -453,9 +499,12 @@ struct EcstasyVulkanDevice::Storage {
 };
 
 #include "ecstasy_gather.inc"
+#include "ecstasy_dk_diagnostics.inc"
 
 void EcstasyVulkanDevice::Storage::Copy(NativeDkSurface& source,NativeDkSurface& destination)
 {
+    DiagnosticCategory(NativeRenderCategory::Copies);
+    if constexpr(platform::nativeDiagnosticsEnabled) {++statistics.nativeDiagnostics.copies;statistics.nativeDiagnostics.copyBytes+=static_cast<std::uint64_t>(source.width)*source.height*4;}
     Require(source.width==destination.width && source.height==destination.height,"Native image copy extents differ");
     dkCmdBufBarrier(commands,DkBarrier_Full,DkInvalidateFlags_Image);
     const auto from=source.View(),to=destination.View();
@@ -467,6 +516,12 @@ void EcstasyVulkanDevice::Storage::Copy(NativeDkSurface& source,NativeDkSurface&
 void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
 {
     if(!batch.count || !batch.scissor.extent.width || !batch.scissor.extent.height)return;
+    auto category=batch.cachedOpaqueScenery ? NativeRenderCategory::Scenery:batch.diagnosticCategory;
+    if(batch.target==14)category=NativeRenderCategory::EnvironmentRemap;
+    else if(batch.textureFunction==5)category=NativeRenderCategory::Fog;
+    else if(batch.textureFunction==6)category=NativeRenderCategory::FocusMask;
+    else if(batch.textureFunction==7 || batch.textureFunction==8)category=NativeRenderCategory::FocusBlur;
+    else if(batch.textureFunction==4 || batch.textureFunction==9 || batch.textureFunction==10)category=NativeRenderCategory::Filters;
     NativeDkSurface* image{};std::array<std::uint32_t,3> samplers{{targetSampler,targetSampler,targetSampler}};
     NativeDkSurface* feedback{};
     if(batch.textureFunction==5 || batch.textureFunction==6)image=fogSnapshot.get();
@@ -483,6 +538,12 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
     }
     if(batch.textureFunction==10)feedback=renderedTargets.at(batch.target).feedback.get();
     Require(image!=nullptr,"Native draw has no sampled image");
+    DiagnosticCategory(category,batch.target);
+    if constexpr(platform::nativeDiagnosticsEnabled) {
+        auto& d=statistics.nativeDiagnostics;const auto kind=static_cast<std::size_t>(category);
+        ++d.draws[kind];d.elements[kind]+=batch.count;++d.targetDraws.at(batch.target);
+        d.indexedDraws+=batch.indexed;d.residentDraws+=batch.residentGeometry;
+    }
     if(descriptorsDirty) {
         dkCmdBufBarrier(commands,DkBarrier_None,DkInvalidateFlags_Descriptors);
         descriptorsDirty=false;
@@ -492,22 +553,22 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
     const std::array<DkResHandle,3> handles{{dkMakeTextureHandle(image->slot,samplers[0]),
         dkMakeTextureHandle(image->slot,samplers[1]),
         dkMakeTextureHandle(feedback ? feedback->slot:image->slot,ordinary && !feedback ? samplers[2]:targetSampler)}};
-    if(drawState.textures.Changed(handles))dkCmdBufBindTextures(commands,DkStage_Fragment,0,handles.data(),3);
+    if(drawState.textures.Changed(handles)) {dkCmdBufBindTextures(commands,DkStage_Fragment,0,handles.data(),3);DiagnosticBind(NativeRenderBind::Textures);}
     const int fragment=NativeDkFragmentVariant(batch.textureFunction,batch.alphaTest,batch.untextured,batch.showcaseEnvironmentBlend);
     if(drawState.fragment!=fragment) {
         const DkShader* shader=fragment<0 ? &fragmentShader.shader:&fragmentVariants[static_cast<std::size_t>(fragment)].shader;
-        dkCmdBufBindShaders(commands,DkStageFlag_Fragment,&shader,1);drawState.fragment=fragment;
+        dkCmdBufBindShaders(commands,DkStageFlag_Fragment,&shader,1);drawState.fragment=fragment;DiagnosticBind(NativeRenderBind::Shaders);
     }
     const DkViewport viewport{batch.viewport.x,batch.viewport.y,batch.viewport.width,batch.viewport.height,batch.viewport.minDepth,batch.viewport.maxDepth};
     const DkScissor scissor{static_cast<std::uint32_t>(batch.scissor.offset.x),static_cast<std::uint32_t>(batch.scissor.offset.y),batch.scissor.extent.width,batch.scissor.extent.height};
     if(drawState.viewport.Changed({{viewport.x,viewport.y,viewport.width,viewport.height,viewport.near,viewport.far}}))
-        dkCmdBufSetViewports(commands,0,&viewport,1);
+        {dkCmdBufSetViewports(commands,0,&viewport,1);DiagnosticBind(NativeRenderBind::Viewport);}
     if(drawState.scissor.Changed({{scissor.x,scissor.y,scissor.width,scissor.height}}))
-        dkCmdBufSetScissors(commands,0,&scissor,1);
+        {dkCmdBufSetScissors(commands,0,&scissor,1);DiagnosticBind(NativeRenderBind::Scissor);}
     if(drawState.depth.Changed((batch.depth ? 1u:0u)|(batch.depthWrite ? 2u:0u))) {
         DkDepthStencilState depth;dkDepthStencilStateDefaults(&depth);
         depth.depthTestEnable=batch.depth;depth.depthWriteEnable=batch.depthWrite;depth.depthCompareOp=DkCompareOp_Lequal;
-        dkCmdBufBindDepthStencilState(commands,&depth);
+        dkCmdBufBindDepthStencilState(commands,&depth);DiagnosticBind(NativeRenderBind::Depth);
     }
     if(drawState.blend.Changed({{batch.blend,batch.showcaseEnvironmentBlend ? 1u:0u}})) {
         DkBlendState blend;dkBlendStateDefaults(&blend);
@@ -532,10 +593,10 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
         DkColorState color;dkColorStateDefaults(&color);
         dkColorStateSetBlendEnable(&color,0,blend.srcColorBlendFactor!=DkBlendFactor_One ||
             blend.dstColorBlendFactor!=DkBlendFactor_Zero || blend.colorBlendOp!=DkBlendOp_Add);
-        dkCmdBufBindColorState(commands,&color);dkCmdBufBindBlendState(commands,0,&blend);
+        dkCmdBufBindColorState(commands,&color);dkCmdBufBindBlendState(commands,0,&blend);DiagnosticBind(NativeRenderBind::Blend,2);
     }
     if(drawState.blendConstant.Changed(batch.blendConstant))
-        dkCmdBufSetBlendConst(commands,batch.blendConstant,batch.blendConstant,batch.blendConstant,batch.blendConstant);
+        {dkCmdBufSetBlendConst(commands,batch.blendConstant,batch.blendConstant,batch.blendConstant,batch.blendConstant);DiagnosticBind(NativeRenderBind::BlendConstant);}
     NativeDkDrawParameters parameters{};
     parameters.draw.function=batch.textureFunction;parameters.draw.test=batch.alphaTest;
     parameters.draw.scale=batch.lodScale;parameters.draw.minification=batch.minification;
@@ -548,16 +609,17 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
         Require(uniformAt+256u<=uniforms->size,"Native uniform ring exhausted");
         std::memcpy(static_cast<unsigned char*>(uniforms->Cpu())+uniformAt,&parameters,sizeof(parameters));
         uniforms->Written(uniformAt,sizeof(parameters));
+        if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.uploadBytes+=sizeof(parameters);
         const auto address=uniforms->Gpu()+uniformAt;uniformAt+=256;
-        dkCmdBufBindUniformBuffer(commands,DkStage_Vertex,0,address,256);dkCmdBufBindUniformBuffer(commands,DkStage_Fragment,0,address,256);
+        dkCmdBufBindUniformBuffer(commands,DkStage_Vertex,0,address,256);dkCmdBufBindUniformBuffer(commands,DkStage_Fragment,0,address,256);DiagnosticBind(NativeRenderBind::Uniforms,2);
     }
     const auto& vertexBuffer=batch.residentGeometry ? residentVertices:*vertices;
     const DkBufExtents extent{vertexBuffer.Gpu(),vertexBuffer.size};
-    if(drawState.vertexBuffer.Changed({{extent.addr,extent.size}}))dkCmdBufBindVtxBuffers(commands,0,&extent,1);
+    if(drawState.vertexBuffer.Changed({{extent.addr,extent.size}})) {dkCmdBufBindVtxBuffers(commands,0,&extent,1);DiagnosticBind(NativeRenderBind::Vertices);}
     const auto primitive=batch.wireframe ? DkPrimitive_Lines:DkPrimitive_Triangles;
     if(batch.indexed) {
         const auto address=batch.residentIndices ? residentIndices.Gpu():indices->Gpu();
-        if(drawState.indexBuffer.Changed(address))dkCmdBufBindIdxBuffer(commands,DkIdxFormat_Uint32,address);
+        if(drawState.indexBuffer.Changed(address)) {dkCmdBufBindIdxBuffer(commands,DkIdxFormat_Uint32,address);DiagnosticBind(NativeRenderBind::Indices);}
         dkCmdBufDrawIndexed(commands,primitive,batch.count,1,batch.first,0,0);
     } else dkCmdBufDraw(commands,primitive,batch.count,1,batch.first,0);
 }
@@ -576,6 +638,7 @@ void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsig
         dkCmdBufBarrier(commands,DkBarrier_Fragments,DkInvalidateFlags_Image);
         dkCmdBufBindRenderTargets(commands,colors,1,&depth);
     };
+    DiagnosticCategory(NativeRenderCategory::Setup,id);
     bind();
     // Full attachment clears must not inherit a previous view's scissor.
     const DkScissor full{0,0,target.width,target.height};dkCmdBufSetScissors(commands,0,&full,1);drawState.scissor.valid=false;
@@ -631,6 +694,7 @@ void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsig
 
 void EcstasyVulkanDevice::Storage::PlanHistory()
 {
+    NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuHistoryMs);
     // Rotate only targets the dependency walk will actually clear/render.
     // A read-only target can sample its unchanged color directly. Neither
     // operation copies pixels; scene/HUD history on display 0 stays separate.
@@ -664,10 +728,13 @@ void EcstasyVulkanDevice::Storage::PlanHistory()
 
 void EcstasyVulkanDevice::Storage::RecordDepth(const EcstasyFrame& frame)
 {
+    NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuReadbackMs);
+    DiagnosticCategory(NativeRenderCategory::Readbacks);
     auto& source=*renderedTargets.at(0).depth;
     for(const auto& request:frame.DepthTransfers()) {
         if(!request.destination || request.width<=0 || request.height<=0)continue;
         DepthReadback copy;copy.request=request;
+        if constexpr(platform::nativeDiagnosticsEnabled)++statistics.nativeDiagnostics.readbackRequests;
         copy.sx=static_cast<float>(options.width)/options.logicalWidth;
         copy.sy=static_cast<float>(options.height)/options.logicalHeight;
         copy.translation={{frame.DisplayTranslation()[0]*options.width,frame.DisplayTranslation()[1]*options.height}};
@@ -686,7 +753,9 @@ void EcstasyVulkanDevice::Storage::RecordDepth(const EcstasyFrame& frame)
             else {
                 copy.buffer=std::make_unique<NativeDkMemory>();
                 copy.buffer->Allocate(device,bytes,DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+                if constexpr(platform::nativeDiagnosticsEnabled) {++statistics.nativeDiagnostics.allocations;statistics.nativeDiagnostics.allocationBytes+=copy.buffer->size;}
             }
+            if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.readbackBytes+=bytes;
             const DkCopyBuf destination{copy.buffer->Gpu(),0,0};
             const DkImageRect region{static_cast<unsigned>(copy.left),static_cast<unsigned>(copy.top),0,copy.width,copy.height,1};
             const auto view=source.View();dkCmdBufCopyImageToBuffer(commands,&view,&region,&destination,0);
@@ -696,6 +765,7 @@ void EcstasyVulkanDevice::Storage::RecordDepth(const EcstasyFrame& frame)
 }
 void EcstasyVulkanDevice::Storage::PublishDepth()
 {
+    NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuReadbackMs);
     for(auto& copy:depthReadbacks) {
         const auto& request=copy.request;
         const auto* source=copy.buffer ? static_cast<const float*>(copy.buffer->Cpu()):nullptr;
@@ -719,25 +789,32 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
 {
     if(!frame && !CanRenderPrepared())return false;
     const auto started=std::chrono::steady_clock::now();
-    Begin();++nextSubmission;
+    statistics={};Begin();++nextSubmission;
     const auto waited=std::chrono::steady_clock::now();
     const auto previousEnvironment=renderedTargets.find(14);
     remapEnvironment=EcstasyAdvanceEnvironmentImages(previousEnvironment!=renderedTargets.end() && previousEnvironment->second.initialized,
         frame!=nullptr,frame && frame->AdvancesPresentation(),frame ? frame->CapturedEnvironmentFaces():0);
+    dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu());
+    DiagnosticStart();
     if(frame) {
         Require(frame->State()==EcstasyFrame::Phase::Ready,"Native renderer needs a sealed frame");
-        statistics={};++gatherSerial;preparedValid=false;
+        ++gatherSerial;preparedValid=false;
         preparedFrame.historyReaders=EcstasyFindNativeHistoryReaders(frame->Commands());
         sceneHistoryBoundary=std::any_of(frame->Commands().begin(),frame->Commands().end(),[](const auto& draw) {return draw.kind==EcstasyDrawKind::SceneHistoryBoundary;});
         useDisplayHistory=!sceneHistoryBoundary || (hasFrame && displaySceneHistoryValid);
+        {
+        NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuTargetsMs);
         Target(0,options.width,options.height);
         for(const auto& draw:frame->Commands())for(const auto* target:{draw.target,draw.sampledTarget})if(target && target->id>=7)
             Target(target->id,static_cast<std::uint32_t>(target->width),static_cast<std::uint32_t>(target->height));
+        }
         gatheredVertices.clear();gatheredIndices.clear();gatheredBatches.clear();gatheredGlyphBounds.clear();
         RetireTextures(*frame);
         const auto started=std::chrono::steady_clock::now();
         Gather(*frame,gatheredVertices,gatheredIndices,gatheredBatches);
         statistics.gatherMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        {
+        NativeDkDiagnosticTimer measured(statistics.nativeDiagnostics.cpuGeometryUploadMs);
         Buffer(vertices,gatheredVertices.data(),gatheredVertices.size()*sizeof(VkVertex));
         Buffer(indices,gatheredIndices.data(),gatheredIndices.size()*sizeof(std::uint32_t));
         Buffer(glyphs,gatheredGlyphBounds.data(),gatheredGlyphBounds.size()*sizeof(gatheredGlyphBounds[0]));
@@ -746,18 +823,22 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
             if(!entry.uploaded) {
                 std::memcpy(static_cast<unsigned char*>(residentVertices.Cpu())+slot*VkResidentGeometryCache::SlotBytes,entry.shadow.data(),entry.count*sizeof(VkVertex));
                 residentVertices.Written(slot*VkResidentGeometryCache::SlotBytes,entry.count*sizeof(VkVertex));
+                if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.uploadBytes+=entry.count*sizeof(VkVertex);
                 entry.uploaded=true;
             }
         }
         for(auto* entry:residentIndexCache.Active())if(!entry->uploaded) {
             std::memcpy(static_cast<unsigned char*>(residentIndices.Cpu())+entry->first*sizeof(std::uint32_t),entry->shadow.data(),entry->shadow.size()*sizeof(std::uint32_t));
             residentIndices.Written(entry->first*sizeof(std::uint32_t),entry->shadow.size()*sizeof(std::uint32_t));entry->uploaded=true;
+            if constexpr(platform::nativeDiagnosticsEnabled)statistics.nativeDiagnostics.uploadBytes+=entry->shadow.size()*sizeof(std::uint32_t);
         }
+        }
+        NativeDkDiagnosticTimer plan(statistics.nativeDiagnostics.cpuPlanMs);
         for(auto& packets:targetPackets)packets.clear();
         for(const auto& batch:gatheredBatches)targetPackets.at(static_cast<std::size_t>(batch.target)).push_back(&batch);
         PlanHistory();preparedValid=true;
     }
-    statistics.fenceWaitMilliseconds=std::chrono::duration<double,std::milli>(waited-started).count();
+    (void)waited;
     statistics.gpuMilliseconds=completedGpuMilliseconds;statistics.gpuTimeAvailable=completedGpuTimeValid;
     statistics.completedGpuFrame=completedGpuFrame;statistics.submittedFrame=nextSubmission;
     statistics.reusedPreparation=frame==nullptr;statistics.availableCpuThreads=NativeSceneEffectiveHardwareConcurrency();
@@ -781,20 +862,51 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     dkCmdBufBindVtxAttribState(commands,attributes,6);
     DkRasterizerState raster;dkRasterizerStateDefaults(&raster);raster.cullMode=DkFace_None;dkCmdBufBindRasterizerState(commands,&raster);
     DkColorWriteState writes;dkColorWriteStateDefaults(&writes);dkCmdBufBindColorWriteState(commands,&writes);
-    dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu());
+    const auto sceneStarted=std::chrono::steady_clock::now();
+    diagnosticCpuActive=statistics.nativeDiagnostics.cpuSample;
+    diagnosticCpuCategory=nativeRenderCategoryCount;
     std::array<unsigned char,15> visited{};RenderTarget(0,visited,frame!=nullptr);
+    statistics.renderProfile.recordSceneMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-sceneStarted).count();
     if(frame)RecordDepth(*frame);
+    DiagnosticEnd();
     dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu()+32);
     // Submit scene work before waiting for a free presentation image.
-    auto list=dkCmdBufFinishList(commands);PublishUploads();__sync_synchronize();dkQueueSubmitCommands(queue,list);dkQueueFlush(queue);
+    auto list=dkCmdBufFinishList(commands);PublishUploads();__sync_synchronize();
+    auto queueStarted=std::chrono::steady_clock::now();dkQueueSubmitCommands(queue,list);dkQueueFlush(queue);
+    statistics.nativeDiagnostics.cpuQueueMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-queueStarted).count();
+    const auto acquireStarted=std::chrono::steady_clock::now();
     const auto imageIndex=dkQueueAcquireImage(queue,swapchain);
+    statistics.nativeDiagnostics.cpuAcquireMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-acquireStarted).count();
     Require(imageIndex>=0,"Native swapchain acquire failed");
     auto& source=*renderedTargets.at(0).color;auto& destination=*swapImages.at(static_cast<std::size_t>(imageIndex));
+    if constexpr(platform::nativeDiagnosticsEnabled)dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu()+64);
     Copy(source,destination);
+    if constexpr(platform::nativeDiagnosticsEnabled)dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu()+96);
     dkCmdBufSignalFence(commands,&fence,true);list=dkCmdBufFinishList(commands);
-    __sync_synchronize();dkQueueSubmitCommands(queue,list);dkQueuePresentImage(queue,swapchain,imageIndex);dkQueueFlush(queue);
+    __sync_synchronize();queueStarted=std::chrono::steady_clock::now();dkQueueSubmitCommands(queue,list);
+    statistics.nativeDiagnostics.cpuQueueMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-queueStarted).count();
+    const auto presentStarted=std::chrono::steady_clock::now();dkQueuePresentImage(queue,swapchain,imageIndex);dkQueueFlush(queue);
+    statistics.nativeDiagnostics.cpuPresentMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-presentStarted).count();
     pending=true;hasFrame=true;
-    statistics.recordSubmitMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-recording).count();
+    (void)recording;
+    DiagnosticMemory();
+    auto& d=statistics.nativeDiagnostics;
+    d.completedDetailFrame=completedDiagnostic.completedDetailFrame;d.gpuDetailAvailable=completedDiagnostic.gpuDetailAvailable;
+    d.gpuDetailTruncated=completedDiagnostic.gpuDetailTruncated;d.gpuCategoryMs=completedDiagnostic.gpuCategoryMs;
+    d.gpuTargetMs=completedDiagnostic.gpuTargetMs;d.gpuPresentationMs=completedDiagnostic.gpuPresentationMs;
+    d.gpuDetailSceneMs=completedDiagnostic.gpuDetailSceneMs;
+    if(d.gpuDetailAvailable && !d.gpuDetailTruncated && d.completedDetailFrame==completedGpuFrame) {
+        auto& gpu=statistics.gpuProfile;gpu.available=true;
+        gpu.mainMilliseconds=d.gpuTargetMs[0];gpu.mirrorMilliseconds=d.gpuTargetMs[7];
+        for(std::size_t id=8;id<d.gpuTargetMs.size();++id)gpu.auxMilliseconds+=d.gpuTargetMs[id];
+        gpu.tailMilliseconds=d.gpuCategoryMs[static_cast<std::size_t>(NativeRenderCategory::Copies)]+
+            d.gpuCategoryMs[static_cast<std::size_t>(NativeRenderCategory::Readbacks)];
+        gpu.setupMilliseconds=std::max(0.0,d.gpuDetailSceneMs-gpu.mainMilliseconds-gpu.mirrorMilliseconds-gpu.auxMilliseconds-gpu.tailMilliseconds);
+    }
+    statistics.presentMilliseconds=d.cpuAcquireMs+d.cpuPresentMs;
+    statistics.recordSubmitMilliseconds=std::max(0.0,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count()-
+        statistics.fenceWaitMilliseconds-statistics.gatherMilliseconds-statistics.presentMilliseconds);
+    statistics.renderProfile.queueSubmitMilliseconds=d.cpuQueueMs;
     statistics.presentationTarget=statistics.presentAccepted=true;
     if(frame) {displaySceneHistoryValid=sceneHistoryBoundary && preparedFrame.historyReaders.display;frame->MarkSubmitted();frame->Complete();}
     return true;
