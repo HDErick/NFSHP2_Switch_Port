@@ -12,6 +12,15 @@ def convert(source,fragment):
     source=re.sub(r'set=\d+,','',source)
     source=source.replace('gl_InstanceIndex','gl_InstanceID')
     source=source.replace('layout(push_constant)','layout(std140,binding=0)')
+    if not fragment:
+        # Vulkan's positive-height viewport maps clip -Y to the top. Both
+        # native APIs use +Y there with OriginUpperLeft (including old deko3d
+        # without YAxisPointsDown). Convert once after the final projection;
+        # textures, scissor, gl_FragCoord and readbacks stay top-to-bottom.
+        position='gl_Position=native.nativeTransformMode!=0 ? projected : vertexPosition;'
+        if source.count(position)!=1:
+            raise RuntimeError('Native vertex projection boundary changed')
+        source=source.replace(position,position+'\n    gl_Position.y=-gl_Position.y;')
     if fragment:
         source=source.replace('int textureFunction; int alphaTest; float lodScale; int minification;',
             'int textureFunction; int alphaTest; float lodScale; int minification;\n'

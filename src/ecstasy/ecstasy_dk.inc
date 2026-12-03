@@ -256,7 +256,13 @@ struct EcstasyVulkanDevice::Storage {
         for(std::size_t at=0;at<swapImages.size();++at) {swapImages[at]=Surface(options.width,options.height,DkImageFormat_RGBA8_Unorm,1,true);images[at]=&swapImages[at]->image;}
         DkSwapchainMaker maker;dkSwapchainMakerDefaults(&maker,device,options.nativeWindow,images,3);
         swapchain=dkSwapchainCreate(&maker);Require(swapchain!=nullptr,"Cannot create native GPU swapchain");
+#ifdef __SWITCH2__
+        // A legacy swap interval withdraws VI2's 120 Hz/VRR request. Apply
+        // the display policy after opening the native swapchain's layer.
+        nx::UpdateDisplayRefresh(true);
+#else
         dkSwapchainSetSwapInterval(swapchain,options.vsync ? 1u:0u);
+#endif
         if(!nextSamplerSlot)targetSampler=Sampler(DkFilter_Linear,DkMipFilter_None,DkWrapMode_ClampToEdge,DkWrapMode_ClampToEdge,0);
     }
     void Wait() {
@@ -701,7 +707,13 @@ bool EcstasyVulkanDevice::CanRenderPrepared() const noexcept {return storage_->C
 bool EcstasyVulkanDevice::RenderPrepared() {return storage_->Render(nullptr);}
 void EcstasyVulkanDevice::InvalidatePrepared() noexcept {storage_->InvalidatePrepared();}
 void EcstasyVulkanDevice::Resize(std::uint32_t width,std::uint32_t height) {if(width!=Width() || height!=Height())storage_->Resize(width,height);}
-void EcstasyVulkanDevice::ConfigurePresentation(bool vsync) {storage_->options.vsync=vsync;dkSwapchainSetSwapInterval(storage_->swapchain,vsync ? 1u:0u);}
+void EcstasyVulkanDevice::ConfigurePresentation(bool vsync) {
+    auto& state=*storage_;if(state.options.vsync==vsync)return;
+    state.options.vsync=vsync;
+#ifndef __SWITCH2__
+    dkSwapchainSetSwapInterval(state.swapchain,vsync ? 1u:0u);
+#endif
+}
 void EcstasyVulkanDevice::SetLogicalSize(std::uint32_t width,std::uint32_t height) {storage_->options.logicalWidth=width;storage_->options.logicalHeight=height;storage_->InvalidatePrepared();}
 std::uint32_t EcstasyVulkanDevice::Width() const noexcept {return storage_->options.width;}
 std::uint32_t EcstasyVulkanDevice::Height() const noexcept {return storage_->options.height;}

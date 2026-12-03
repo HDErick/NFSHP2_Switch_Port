@@ -3879,6 +3879,7 @@ void graphicsNotifyPresentationComplete() noexcept {
 #include <vulkan/vulkan.h>
 #ifdef HP2_ENABLE_DEKO3D
 #include "src/nx/platform.hpp"
+#include "src/nx/display.hpp"
 #ifdef __SWITCH2__
 #include <drako3d.h>
 #include <uam2rt.h>

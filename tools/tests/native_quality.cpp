@@ -7,16 +7,26 @@ int main() {
     // Main and mirror scenery reductions cannot bring the car's four-pixel
     // rejection threshold closer. Both players keep at least the retail range.
     for(int view : {1,2,3})assert(nativeVehicleVisibilityDistanceScale(view)==1.0f);
-    // Never add a second 60 FPS pacer on top of Switch 1 FIFO. Keep the
-    // software cap if VSync is off, and preserve all Switch 2 limits.
-    assert(nx::SoftwarePresentationLimit(0,true)==0);
-    assert(nx::SoftwarePresentationLimit(30,true)==30);
-    assert(nx::SoftwarePresentationLimit(60,false)==60);
-#ifdef __SWITCH2__
-    assert(nx::SoftwarePresentationLimit(60,true)==60);
-    assert(nx::SoftwarePresentationLimit(120,true)==120);
+    // Test every accepted config cap, including native Switch 1's 60 FPS
+    // case: mailbox must keep its software limiter instead of relying on FIFO.
+    for(int cap=0;cap<=nx::maximumFrameLimit;++cap) {
+        assert(nx::SoftwarePresentationLimit(cap,false)==cap);
+#if defined(HP2_ENABLE_DEKO3D) || defined(__SWITCH2__)
+        assert(nx::SoftwarePresentationLimit(cap,true)==cap);
 #else
-    assert(nx::SoftwarePresentationLimit(60,true)==0);
+        assert(nx::SoftwarePresentationLimit(cap,true)==(cap==60 ? 0:cap));
+#endif
+    }
+#ifdef HP2_ENABLE_DEKO3D
+    assert(!nx::PresentationVsync(true,true));
+    assert(!nx::PresentationVsync(false,true));
+    assert(nx::PresentationVsync(true,false));
+    assert(nx::PresentationVsync(false,false));
+#else
+    for(bool gameplay : {false,true}) {
+        assert(nx::PresentationVsync(true,gameplay));
+        assert(!nx::PresentationVsync(false,gameplay));
+    }
 #endif
 #ifdef __SWITCH2__
     assert(nativeRenderSettings().drawDistanceScale==1 && !nativeSceneQuality().reducedOpponents);

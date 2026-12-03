@@ -283,8 +283,9 @@ public:
         // Camera targets already use the fixed console render extent. A PC
         // profile's 1280x720 preference must not enlarge a 1080p viewport again.
         graphics_.SetLogicalSize(width,height);
-        graphics_.ConfigurePresentation(vsync);
-        presentationVsync_=vsync;
+        const bool synchronized=hp2::nx::PresentationVsync(vsync,hp2::nx::gameplayPresentation);
+        graphics_.ConfigurePresentation(synchronized);
+        presentationVsync_=synchronized;
     }
 
 private:

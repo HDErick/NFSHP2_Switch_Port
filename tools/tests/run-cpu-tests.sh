@@ -19,8 +19,11 @@ common=(-std=c++17 -O2 -ffp-contract=off -pthread -I.)
     -o "$output/collision-helpers.exe"
 "$output/collision-helpers.exe"
 for platform in switch switch2; do
-    definitions=(-D__SWITCH__)
-    if [[ "$platform" == switch2 ]]; then definitions+=(-D__SWITCH2__); fi
-    "$compiler" "${common[@]}" "${definitions[@]}" tools/tests/native_quality.cpp -o "$output/quality-$platform.exe"
-    "$output/quality-$platform.exe"
+    for renderer in vulkan native; do
+        definitions=(-D__SWITCH__)
+        if [[ "$platform" == switch2 ]]; then definitions+=(-D__SWITCH2__); fi
+        if [[ "$renderer" == native ]]; then definitions+=(-DHP2_ENABLE_DEKO3D); fi
+        "$compiler" "${common[@]}" "${definitions[@]}" tools/tests/native_quality.cpp -o "$output/quality-$platform-$renderer.exe"
+        "$output/quality-$platform-$renderer.exe"
+    done
 done

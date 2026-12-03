@@ -10,7 +10,15 @@ void UpdateDisplayRefresh(bool force) {
     // Do not set a swap interval after this: it withdraws VI2's 120 Hz request.
     // VI2 falls back to 60 Hz on a display/system that cannot use 120 Hz.
     static int applied=-1;
+#ifdef HP2_ENABLE_DEKO3D
+    // The native renderer uses the game's software limiter for all caps.
+    // Leave VI2 at its highest available refresh/VRR rate, including while
+    // menus or saved PC settings request VSync. Never overwrite it with a
+    // legacy interval (which forces N/60 s and cancels 120 Hz).
+    constexpr int high=1;
+#else
     const int high=userSettings.frameLimit==0 || userSettings.frameLimit>60;
+#endif
     if(!force && applied==high)return;
     auto* window=nwindowGetDefault();
     const Result result=high ? nwindowSetFrameRates(window,0,0,true) :

@@ -22,7 +22,7 @@ Switch 1 additionally requires devkitPro's Deko3D library and `uam` tool:
 bash tools/nx/build-native-switch1.sh
 ```
 
-Output: `build-nx/native-deko3d/NFSHP2-Switch-Deko3D.nro`.
+Output: `build-nx/native-deko3d/NFSHP2-Switch.nro`.
 
 Switch 2 requires ounce-devkit/libounce and external Drako3D and uam2rt SDKs.
 Use matching headers and libraries, including the fixes used by the BO2 port:
@@ -34,7 +34,7 @@ export HP2_UAM2RT_SDK=/path/to/sdk/opt/devkitpro/portlibs/switch2
 bash tools/nx/build-native-switch2.sh
 ```
 
-Output: `build-nx/native-drako3d/NFSHP2-Switch2-Drako3D.nro`.
+Output: `build-nx/native-drako3d/NFSHP2-Switch2.nro`.
 
 On Windows, `HP2_ICON_PYTHON` can select a host Python with Pillow; the scripts
 also use it for native shader generation. `JOBS` selects build parallelism.
@@ -47,10 +47,21 @@ Put the native NRO beside the existing PAL `ZDIR.BIN` and `ZZDATA.BIN`:
 - Switch 1: `sdmc:/switch/NFSHP2-Switch/`
 - Switch 2: `sdmc:/switch/NFSHP2-Switch2/`
 
-The distinct filenames and homebrew-menu titles identify each test backend.
+Native builds now use the default NRO filenames; replace the existing NRO in
+its game folder. Homebrew-menu titles still identify each test backend.
 They use the same configuration, saves, controller glyphs and frame rate/quality
 policies. Switch 1 remains 720p with fixed 0.3x scenery; Switch 2 remains 1080p
-with the existing full/high-FPS quality choices. Vehicle visibility keeps the
+with the existing full/high-FPS quality choices. Gameplay caps are enforced
+by the existing software limiter, including 60 FPS and Uncapped (no software
+cap). Switch 1 uses swap interval 0 in gameplay; Switch 2 keeps VI2's highest
+available refresh/VRR request and never sets a legacy swap interval. VI2 can
+still limit visible presentation to the display's refresh rate.
+
+The native vertex shader converts Vulkan's clip-space Y direction before
+rasterization on both consoles. Render-target textures and readbacks retain
+their top-to-bottom layout.
+
+Vehicle visibility keeps the
 corrected normal range, and scenery GPU clipping remains at 512 strips.
 
 Switch 1 embeds offline-compiled DKSH vertex/fragment programs. Switch 2 embeds
