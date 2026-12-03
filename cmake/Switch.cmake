@@ -1,5 +1,5 @@
-if(NOT HP2_ENABLE_VULKAN)
-    message(FATAL_ERROR "The Nintendo Switch port requires the native Vulkan renderer")
+if(NOT HP2_ENABLE_VULKAN AND NOT HP2_SWITCH_RENDERER STREQUAL "native")
+    message(FATAL_ERROR "The Nintendo Switch port requires a GPU renderer")
 endif()
 
 # MSYS converts the library paths on the command line for devkitA64.
@@ -34,12 +34,21 @@ else()
     set_target_properties(NFSHP2 PROPERTIES OUTPUT_NAME "NFSHP2-Switch")
     set(hp2_nacp_name "Need for Speed: Hot Pursuit 2")
 endif()
+if(HP2_SWITCH_RENDERER STREQUAL "native")
+    if(NINTENDO_SWITCH2)
+        set_target_properties(NFSHP2 PROPERTIES OUTPUT_NAME "NFSHP2-Switch2-Drako3D")
+        set(hp2_nacp_name "Need for Speed: Hot Pursuit 2 - Drako3D test")
+    else()
+        set_target_properties(NFSHP2 PROPERTIES OUTPUT_NAME "NFSHP2-Switch-Deko3D")
+        set(hp2_nacp_name "Need for Speed: Hot Pursuit 2 - Deko3D test")
+    endif()
+endif()
 nx_generate_nacp(OUTPUT NFSHP2.nacp NAME "${hp2_nacp_name}"
     AUTHOR "HDErick" VERSION "1.1")
 find_program(HP2_ICON_PYTHON NAMES python3 python REQUIRED)
 set(HP2_PIPELINE_CACHE_SEED "${CMAKE_CURRENT_SOURCE_DIR}/VulkanPipelineCache.bin")
 set(HP2_PIPELINE_CACHE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pipeline_cache_seed.inc")
-if(NOT NINTENDO_SWITCH2)
+if(NOT NINTENDO_SWITCH2 AND NOT HP2_SWITCH_RENDERER STREQUAL "native")
     add_custom_command(OUTPUT "${HP2_PIPELINE_CACHE_HEADER}"
         COMMAND "${HP2_ICON_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/nx/embed_pipeline_cache.py"
             "${HP2_PIPELINE_CACHE_SEED}" "${HP2_PIPELINE_CACHE_HEADER}"

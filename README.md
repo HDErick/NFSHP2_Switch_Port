@@ -2,6 +2,9 @@
 
 Nintendo Switch and Nintendo Switch 2 port of the PlayStation 2 game engine.
 
+Experimental [native Deko3D / Drako3D builds](docs/Native-GPU.md) are available
+for console testing. The regular builds use Vulkan.
+
 **Game data required: PlayStation 2 PAL version 1.00 (SLES-50731).** Use the original `ZDIR.BIN` and `ZZDATA.BIN` from the disc's `NFSHP2` directory. Game data is not included.
 
 ## Web installer and downloads

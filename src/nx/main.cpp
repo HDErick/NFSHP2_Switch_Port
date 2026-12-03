@@ -70,11 +70,13 @@ hp2::EcstasyVulkanOptions graphicsOptions()
     options.logicalHeight=height;
     options.nativeWindow=window;
     options.fixedRenderExtent=true;
+#ifndef HP2_ENABLE_DEKO3D
     options.asyncPipelines=true;
     options.streamTransformBatching=true;
     options.pipelineCachePath=std::string(installDirectory)+"/Saves/VulkanPipelineCache.bin";
     const auto seed=hp2::nx::BundledPipelineCache();
     options.pipelineCacheSeedData=seed.data;options.pipelineCacheSeedSize=seed.size;
+#endif
     return options;
 }
 
@@ -410,7 +412,17 @@ int main(int argc,char** argv)
            <<" projection_bytes="<<sizeof(hp2::EcstasyDrawProjection)<<std::endl;
         log<<"Opening PAL game data"<<std::endl;
         hp2::GameResources files(argc>1?std::filesystem::path(argv[1]):base);
-        log<<"Creating Switch Vulkan host "<<width<<'x'<<height<<", CPU workers="
+        log<<"Creating Switch "<<
+#ifdef HP2_ENABLE_DEKO3D
+#ifdef __SWITCH2__
+            "Drako3D"
+#else
+            "Deko3D"
+#endif
+#else
+            "Vulkan"
+#endif
+            <<" host "<<width<<'x'<<height<<", CPU workers="
            <<hp2::NativeSceneEffectiveHardwareConcurrency()<<std::endl;
         hp2::configureNativeRenderSettings({});
         hp2::configureNativeFrameLimitQuality(hp2::nx::userSettings.frameLimit);

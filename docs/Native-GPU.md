@@ -1,0 +1,81 @@
+# Native Deko3D and Drako3D test builds
+
+The native backend submits GPU commands through Deko3D on Switch 1 and its
+API-compatible Drako3D implementation on Switch 2. It shares CPU Gather,
+resident geometry, texture decoding and the canonical lighting/material GLSL
+with the Vulkan backend. The native build links no Vulkan loader or NVK driver.
+Some shared CPU packet types retain their existing `Vk` names; the Khronos
+headers describing those POD records do not introduce a runtime driver.
+
+The existing Vulkan builds remain available. These native builds need console
+validation before becoming the default. Compilation and static verification
+cannot establish visual parity or a performance gain on the actual GPUs.
+
+## Build
+
+Use the same devkitPro dependencies, Python/Pillow, icon and PAL 1.00 game data
+as the regular Switch builds.
+
+Switch 1 additionally requires devkitPro's Deko3D library and `uam` tool:
+
+```sh
+bash tools/nx/build-native-switch1.sh
+```
+
+Output: `build-nx/native-deko3d/NFSHP2-Switch-Deko3D.nro`.
+
+Switch 2 requires ounce-devkit/libounce and external Drako3D and uam2rt SDKs.
+Use matching headers and libraries, including the fixes used by the BO2 port:
+
+```sh
+export HP2_DRAKO3D_INCLUDE=/path/to/drako3d/include
+export HP2_DRAKO3D_LIBRARY=/path/to/lib/libdrako3d.a
+export HP2_UAM2RT_SDK=/path/to/sdk/opt/devkitpro/portlibs/switch2
+bash tools/nx/build-native-switch2.sh
+```
+
+Output: `build-nx/native-drako3d/NFSHP2-Switch2-Drako3D.nro`.
+
+On Windows, `HP2_ICON_PYTHON` can select a host Python with Pillow; the scripts
+also use it for native shader generation. `JOBS` selects build parallelism.
+SDK headers, compiler libraries and drivers stay outside this repository.
+
+## Run
+
+Put the native NRO beside the existing PAL `ZDIR.BIN` and `ZZDATA.BIN`:
+
+- Switch 1: `sdmc:/switch/NFSHP2-Switch/`
+- Switch 2: `sdmc:/switch/NFSHP2-Switch2/`
+
+The distinct filenames and homebrew-menu titles identify each test backend.
+They use the same configuration, saves, controller glyphs and frame rate/quality
+policies. Switch 1 remains 720p with fixed 0.3x scenery; Switch 2 remains 1080p
+with the existing full/high-FPS quality choices. Vehicle visibility keeps the
+corrected normal range, and scenery GPU clipping remains at 512 strips.
+
+Switch 1 embeds offline-compiled DKSH vertex/fragment programs. Switch 2 embeds
+their GLSL and compiles the two fixed programs with uam2rt during device startup,
+using the libounce thread-pointer adaptation from BO2. There is no per-draw
+pipeline compilation and no Vulkan pipeline-cache dependency.
+
+## Implementation and validation
+
+The native implementation owns mapped GPU buffers, persistent geometry/index
+uploads, cached image/sampler descriptors, pooled texture upload pages,
+swapchain images, GPU fences and readbacks. It preserves source blend equations,
+Z tests, mirrors, environment-map targets/history, fog depth sampling,
+depth-of-field taps and scene-only RT/LT history boundaries. CPU frame reuse
+submits fresh GPU work from owned preparation. Sun depth samples publish after
+the GPU fence, without keeping borrowed gameplay objects alive.
+
+Startup/shader failures use the existing error reporting. Native driver errors
+also append `NFSHP2_native_error.txt` beside the NRO; this is an error-only file,
+not per-frame logging. Initial hardware checks should cover startup/language
+selection, showroom, a race with opponents/cops, mirrors/reflections, RT/LT,
+split screen, suspend/resume, and the supported frame-rate modes.
+
+Reference: the native backends in
+[Wiiucoop/bo2-switch-port, NX branch](https://github.com/Wiiucoop/bo2-switch-port/tree/NX),
+especially `nx/host/dk`, its Drako3D header adapter and uam2rt thread-pointer
+handling. The game-specific native submission code here is independent of
+BO2's D3D11/guest transport.
