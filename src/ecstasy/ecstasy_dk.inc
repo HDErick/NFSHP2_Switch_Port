@@ -449,7 +449,7 @@ struct EcstasyVulkanDevice::Storage {
     }
     EcstasyVulkanColorReadback ReadColorTarget(std::int32_t);
     std::uint32_t uniformAt{};
-    bool sceneHistoryBoundary{},displaySceneHistoryValid{},useDisplayHistory{};
+    bool sceneHistoryBoundary{},displaySceneHistoryValid{},useDisplayHistory{},remapEnvironment{};
 };
 
 #include "ecstasy_gather.inc"
@@ -565,11 +565,12 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
 void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsigned char,15>& visited,bool updateHistory)
 {
     if(visited[id]==2)return;
+    auto& target=renderedTargets.at(id);
+    if(id==14 && target.initialized && !remapEnvironment) {visited[id]=2;return;}
     Require(visited[id]!=1,"Native render target dependency cycle");visited[id]=1;
     const auto& packets=targetPackets[id];
     for(const auto* packet:packets)if(packet->sampledTarget>=0 && packet->sampledTarget!=id && !packet->sampledPreviousFrame)
         RenderTarget(packet->sampledTarget,visited,updateHistory);
-    auto& target=renderedTargets.at(id);
     auto bind=[&] {
         const auto color=target.color->View(),depth=target.depth->View();const DkImageView* colors[]={&color};
         dkCmdBufBarrier(commands,DkBarrier_Fragments,DkInvalidateFlags_Image);
@@ -578,7 +579,10 @@ void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsig
     bind();
     // Full attachment clears must not inherit a previous view's scissor.
     const DkScissor full{0,0,target.width,target.height};dkCmdBufSetScissors(commands,0,&full,1);drawState.scissor.valid=false;
-    const float clear[4]={0,0,0,1};dkCmdBufClearColor(commands,0,DkColorMask_RGBA,clear);
+    const float clear[4]={0,0,0,1};
+    // The mapped environment image accumulates partial face/back-patch
+    // updates. Clearing it per pass makes untouched faces alternate black.
+    if(id!=14 || !target.initialized)dkCmdBufClearColor(commands,0,DkColorMask_RGBA,clear);
     dkCmdBufClearDepthStencil(commands,true,1.0f,0,0);
     bool copiedDepth=false;std::uint32_t feedbackGroup=0;
     for(const auto* packet:packets) {
@@ -633,6 +637,7 @@ void EcstasyVulkanDevice::Storage::PlanHistory()
     std::array<bool,15> scheduled{},readPrevious{};
     const auto visit=[&](auto&& self,std::int32_t id)->void {
         if(scheduled.at(id))return;
+        if(id==14 && renderedTargets.at(id).initialized && !remapEnvironment)return;
         scheduled[id]=true;
         for(const auto* batch:targetPackets[id]) {
             if(batch->sampledTarget<0)continue;
@@ -649,10 +654,11 @@ void EcstasyVulkanDevice::Storage::PlanHistory()
             }
             continue;
         }
-        const auto action=NativeDkAuxiliaryHistory(target.initialized,readPrevious.at(item.first),scheduled.at(item.first));
+        const auto action=NativeDkAuxiliaryHistory(target.initialized,readPrevious.at(item.first),scheduled.at(item.first),item.first==14);
         target.previousValid=action!=NativeDkHistoryAction::Unused;
         target.previousAliasesColor=action==NativeDkHistoryAction::Alias;
         if(action==NativeDkHistoryAction::Rotate)std::swap(target.color,target.previous);
+        else if(action==NativeDkHistoryAction::Copy)Copy(*target.color,*target.previous);
     }
 }
 
@@ -715,6 +721,9 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     const auto started=std::chrono::steady_clock::now();
     Begin();++nextSubmission;
     const auto waited=std::chrono::steady_clock::now();
+    const auto previousEnvironment=renderedTargets.find(14);
+    remapEnvironment=EcstasyAdvanceEnvironmentImages(previousEnvironment!=renderedTargets.end() && previousEnvironment->second.initialized,
+        frame!=nullptr,frame && frame->AdvancesPresentation(),frame ? frame->CapturedEnvironmentFaces():0);
     if(frame) {
         Require(frame->State()==EcstasyFrame::Phase::Ready,"Native renderer needs a sealed frame");
         statistics={};++gatherSerial;preparedValid=false;

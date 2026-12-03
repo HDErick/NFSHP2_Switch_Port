@@ -30,7 +30,7 @@ not an imported emulator, D3D transport, or replacement GPU driver.
 | CPU-cached streaming vertices, indices, shading data, constants and texture staging | Removes uncached CPU writes in preparation and draw recording | Coalesced dirty ranges flushed with the public SDK API before GPU submission; previous frame fenced before reuse |
 | CPU-cached resident geometry uploads | Faster cold uploads using the existing geometry cache | Only rewritten entries are marked dirty; no changes to source validation or residency ownership |
 | Nine specialized fragment variants plus generic fallback | Common textured/untextured draws no longer carry unrelated fog/focus/filter branches; alpha-free variants permit compiler depth optimizations | Same canonical equations; only material constants change; rare modes and showcase blending retain generic behavior |
-| Rotate auxiliary color/history images | Avoids copying a target that is about to be cleared anyway | Uses actual render-target dependency reachability, not just presence in the captured command list |
+| Rotate fully replaced auxiliary color/history images | Avoids copying a target that is about to be cleared anyway | Uses actual render-target dependency reachability. Partial environment-map updates retain their existing destination and use a separate snapshot when earlier draws need it |
 | Alias unchanged auxiliary history | A read-only previous-frame target can sample its retained color without a copy | Only when that target will not render in this captured frame; retained replay keeps the same history choice |
 | Reuse target packet lists during prepared replay | Avoids rebuilding vectors of batch pointers for the same owned preparation | Rebuild after every fresh Gather; clear before repopulating |
 | Pool sun/depth-readback buffers | Removes repeated GPU allocation/free from steady-state sun visibility sampling | Reuse only after completion and CPU publication; destination ownership unchanged |
@@ -97,3 +97,19 @@ Console validation should compare the same race, cars, camera and FPS setting
 against the preceding build. Check reflections, RT/LT, fog/sun occlusion, vehicle
 shadows, menus and split screen. No FPS percentage is claimed from compilation,
 host tests or another game's measurements.
+
+## Vehicle flashing follow-up
+
+A Switch 2 test reported reflection flashes at all FPS settings, with a slower
+flash rate at 20 FPS. Inspection found that the native mapped environment target
+was cleared per pass, even though its face/back-patch draws are partial updates.
+The rotation optimization also assumed every destination could be discarded.
+The existing Vulkan renderer retains this target's contents and guards remapping
+with `EcstasyAdvanceEnvironmentImages`.
+
+Both native backends now retain the map after initialization, use a separate
+previous-image copy when both versions are needed, and use the shared update
+policy to avoid re-blending on retained/render-only presentations without a new
+camera capture. Other fully replaced auxiliary targets keep rotation. This is a
+concrete correctness fix and a plausible cause of the observed flashing; console
+confirmation is still needed. Shader variants and cached uploads are retained.

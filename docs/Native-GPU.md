@@ -87,8 +87,12 @@ the GPU fence, without keeping borrowed gameplay objects alive.
 Draw state and identical consecutive constants are cached within each command
 list. Uploads use CPU-cached memory; every written range is explicitly flushed
 before submission. GPU readbacks and descriptors remain uncached. Auxiliary
-history uses image rotation when its target will render and aliases unchanged
-color when it will not; the display's scene/HUD history remains a separate path.
+history uses image rotation for targets fully replaced by a render, and aliases
+unchanged color when it will not render. The partially updated environment map
+retains untouched regions and takes a separate snapshot when needed by earlier
+draws. It updates once per camera capture/logical tick, including presentations
+between ticks, and is not re-blended during retained replay. The display's
+scene/HUD history remains a separate path.
 Depth-readback allocations are reused only after their fence completes.
 
 Startup/shader failures use the existing error reporting. Native driver errors

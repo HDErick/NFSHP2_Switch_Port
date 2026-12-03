@@ -67,5 +67,28 @@ int main() {
             }
         }
     }
-    std::puts("Native DK state/flush/variant/history policies passed");
+    // A partial-update target cannot exchange its destination with a scratch
+    // image. Preserve all untouched faces while publishing a separate snapshot
+    // for earlier scene draws; read-only captures can still alias current.
+    std::array<int,6> mapped{},snapshot{},expected{};
+    initialized=false;
+    for(int frame=0;frame<10000;++frame) {
+        random=random*1664525u+1013904223u;
+        const bool render=!initialized || (random&8u)!=0,read=(random&4u)!=0;
+        const auto before=mapped;
+        const bool hadPrevious=initialized;
+        const auto action=NativeDkAuxiliaryHistory(initialized,read,render,true);
+        assert(action!=NativeDkHistoryAction::Rotate);
+        if(action==NativeDkHistoryAction::Copy)snapshot=mapped;
+        if(render) {
+            const auto face=static_cast<unsigned>(frame)%mapped.size();
+            mapped[face]=frame;expected[face]=frame;initialized=true;
+        }
+        assert(mapped==expected);
+        if(read && hadPrevious) {
+            const auto& history=action==NativeDkHistoryAction::Alias ? mapped:snapshot;
+            assert(history==before);
+        }
+    }
+    std::puts("Native DK state/flush/variant/history and partial-map policies passed");
 }

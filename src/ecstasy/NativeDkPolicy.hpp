@@ -37,9 +37,13 @@ inline constexpr int NativeDkFragmentVariant(int function,int alpha,bool untextu
     return function<2 ? function*3+alpha:-1;
 }
 
-enum class NativeDkHistoryAction {Unused,Rotate,Alias};
-inline constexpr NativeDkHistoryAction NativeDkAuxiliaryHistory(bool initialized,bool readPrevious,bool willRender) noexcept {
+enum class NativeDkHistoryAction {Unused,Rotate,Alias,Copy};
+inline constexpr NativeDkHistoryAction NativeDkAuxiliaryHistory(bool initialized,bool readPrevious,bool willRender,
+    bool preserveContents=false) noexcept {
     if(!initialized || !readPrevious)return NativeDkHistoryAction::Unused;
+    // Partial environment updates need the last completed image both as the
+    // destination's retained contents and as immutable previous-frame input.
+    if(willRender && preserveContents)return NativeDkHistoryAction::Copy;
     return willRender ? NativeDkHistoryAction::Rotate:NativeDkHistoryAction::Alias;
 }
 }
