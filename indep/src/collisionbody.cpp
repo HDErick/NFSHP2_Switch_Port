@@ -1,3 +1,5 @@
+#include <atomic>
+#include <vector>
 #include "indep/inc/AnimatedDriver.hpp"
 #include "indep/inc/CarDamage.hpp"
 #include "indep/inc/Pursuit.hpp"
@@ -13,6 +15,7 @@
 #include "indep/inc/World.hpp"
 
 #include <limits.h>
+#include <stdlib.h>
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -394,12 +397,14 @@ static void changePairMask(CollisionSystem* system, const CollisionShape* first,
     else system->space->pairBits[bit>>3]&=(uint8_t)~mask;
 }
 
+extern std::atomic<uint32_t> collisionWitnessMemoEpoch;
 void collisionSystemInitialize(CollisionSystem* system, CollisionSpace* space,
                                CollisionPair* pairs, size_t pairCapacity,
                                CollisionQueuedContact* contacts, size_t contactCapacity,
                                CollisionImpact* impacts, size_t impactCapacity,
                                const CollisionSolverTuning* tuning)
 {
+    collisionWitnessMemoEpoch.fetch_add(1,std::memory_order_relaxed);
     memset(system,0,sizeof(*system));
     memset(pairs,0,pairCapacity*sizeof(*pairs));
     memset(contacts,0,contactCapacity*sizeof(*contacts));
@@ -650,6 +655,188 @@ int32_t collisionPairObsolete(const CollisionSystem* system, const CollisionPair
     return !collisionParticipantEligible(system,pair->first) || !collisionParticipantEligible(system,pair->second);
 }
 
+// Speculative queue queries (exact): before the initial queue pass every
+// pair's witness query runs on helpers from that pair's own witness and
+// frames (nothing in the pass writes another pair's witness or any shape
+// pose). Only random draws are order-dependent: a terminal restart's two
+// vertex draws are made here in pair order from the real state, and a query
+// that restarted earlier is rerun serially.
+int32_t collisionWitnessQueryPredict(CollisionWitness* witness, const float firstFrame[16],
+    const float firstPosition[4], const float secondFrame[16], const float secondPosition[4],
+    int32_t* pending, uint64_t counters[4]);
+unsigned collisionHelperCount();
+void collisionHelperRun(unsigned count,void (*function)(void*,unsigned),void* context);
+extern int collisionSpeculationMode;
+extern uint64_t collisionWitnessQueries,collisionWitnessIterations,collisionWitnessRestarts,collisionWitnessExhausted;
+uint64_t collisionQueuePredicted=0,collisionQueueFallbacks=0,collisionQueueChecks=0,collisionQueueMismatches=0;
+int collisionQueuePrediction=[] {
+#if !defined(__vita__)
+    if(const char* value=getenv("HP2_QUEUE_PRED"))return value[0]=='0' ? 0:1;
+#endif
+    return 1;
+}(); // Vita queue_pred_off.txt: 0
+namespace {
+struct QueuePrediction {
+    const CollisionSystem* system;
+    int plan;
+    CollisionPair* pair;
+    const float* frames[4];
+    CollisionWitness witness;
+    int32_t result,pending;
+    uint64_t counters[4];
+    bool valid;
+};
+std::vector<QueuePrediction> queuePredictions;
+std::vector<int32_t> queuePredictionSlot;
+bool queuePredictionActive=false;
+void queueFrames(const CollisionPair* pair,const float* frames[4]);
+void runQueuePrediction(void* context,unsigned index)
+{
+    auto& entry=static_cast<QueuePrediction*>(context)[index];
+    entry.witness=entry.pair->witness;
+    entry.counters[0]=0;entry.counters[1]=entry.counters[2]=entry.counters[3]=0;
+    entry.result=collisionWitnessQueryPredict(&entry.witness,entry.frames[0],entry.frames[2],
+        entry.frames[1],entry.frames[3],&entry.pending,entry.counters);
+    if (entry.plan && entry.pending>=0 && entry.result==2)
+        collisionContactPlanPrepare(index,entry.system,entry.pair,entry.witness);
+}
+}
+
+// Resolve-loop requeues (affected!=nullptr): the same exactness argument
+// holds. A requeue pass reads the post-response poses and writes only the
+// queued pair's witness, the random state, contacts and car tick stamps;
+// a pair queued twice in one pass (both participants affected) uses the
+// prediction once and queries serially the second time.
+int collisionRequeuePrediction=1; // Vita requeue_pred_off.txt: 0
+// Smallest batch handed to the helpers; smaller batches query serially
+// (identical results either way). Vita pred_min.txt holds the number.
+int collisionPredictMinimum=2;
+void collisionPairPredictQueue(CollisionSystem* system,CollisionParticipant* const* affected,size_t affectedCount)
+{
+    queuePredictionActive=false;
+    if (!collisionQueuePrediction || collisionHelperCount()==0) return;
+    if (affected && !collisionRequeuePrediction) return;
+    queuePredictions.clear();
+    for (CollisionPair* pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next) {
+        if (affected) {
+            if (pair->processedCount>=2) continue;
+            bool involved=false;
+            for (size_t index=0;index<affectedCount && !involved;++index)
+                involved=pair->first==affected[index] || pair->second==affected[index];
+            if (!involved) continue;
+        }
+        if (!collisionParticipantEligible(system,pair->first) || !collisionParticipantEligible(system,pair->second)) continue;
+        QueuePrediction entry{};
+        entry.system=system;
+        entry.pair=pair;queueFrames(pair,entry.frames);
+        queuePredictions.push_back(entry);
+    }
+    if (queuePredictions.size()<(size_t)collisionPredictMinimum) return;
+    if (queuePredictionSlot.size()<system->pairCapacity) queuePredictionSlot.assign(system->pairCapacity,-1);
+    const bool pipeline=collisionContactPipelineEnabled();
+    if (pipeline) collisionContactPlanReserve(queuePredictions.size());
+    for (auto& entry:queuePredictions) entry.plan=pipeline ? 1:0;
+    collisionHelperRun((unsigned)queuePredictions.size(),runQueuePrediction,queuePredictions.data());
+    for (size_t index=0;index<queuePredictions.size();++index) {
+        auto& entry=queuePredictions[index];
+        entry.valid=entry.pending>=0;
+        queuePredictionSlot[(size_t)(entry.pair-system->pairs)]=(int32_t)index;
+    }
+    queuePredictionActive=true;
+    if (pipeline) {
+        // Mirror the queue loop: each pair queued once per matching affected
+        // participant; a second queue of one pair queries serially, so the
+        // layout stops after its first.
+        static std::vector<CollisionPipelineSeed> seeds;
+        seeds.clear();
+        for (size_t index=0;index<queuePredictions.size();++index) {
+            auto& entry=queuePredictions[index];
+            if (!entry.valid) break;
+            size_t calls=1;
+            if (affected) {
+                calls=0;
+                for (size_t at=0;at<affectedCount;++at)
+                    calls+=(entry.pair->first==affected[at] || entry.pair->second==affected[at]) ? 1u:0u;
+            }
+            CollisionShape* first=entry.pair->first->shape;
+            CollisionShape* second=entry.pair->second->shape;
+            const bool suppressed=first->active && second->active &&
+                (collisionParticipantSuppressesResponse(system,entry.pair->first) ||
+                 collisionParticipantSuppressesResponse(system,entry.pair->second));
+            seeds.push_back({entry.pair,entry.pending,&entry.witness,index,entry.result==2 && !suppressed ? 1:0});
+            if (calls>=2) break;
+        }
+        collisionContactPipelineStart(system,seeds.data(),seeds.size());
+    }
+}
+
+void collisionPairPredictQueueEnd(CollisionSystem* system)
+{
+    collisionContactPipelineEnd();
+    if (!queuePredictionActive) return;
+    for (const auto& entry:queuePredictions) queuePredictionSlot[(size_t)(entry.pair-system->pairs)]=-1;
+    queuePredictionActive=false;
+}
+
+extern uint64_t collisionSplitMicros[8],collisionSplitCounts[8];
+uint32_t collisionSplitNow();
+// Diagnostic (render.collision_kinds): per pair class 0 car-car, 1 car-terrain,
+// 2 other: [c] queue queries, [3+c] walk steps, [6+c] contacts queued,
+// [9+c] resolve us, [12+c] resolves; [15] terrain scan us, [16] terrain
+// shapes created, [17] terrain polygons tested, [18] scans.
+uint64_t collisionKindStats[20]{};
+int collisionPairClass(const CollisionPair* pair)
+{
+    const int a=pair->first->shape->kind,b=pair->second->shape->kind;
+    if (a==0 && b==0) return 0;
+    if ((a==0 && b==3) || (a==3 && b==0)) return 1;
+    return 2;
+}
+static int32_t queueWitnessQuery(CollisionSystem* system, CollisionPair* pair, const float* frames[4])
+{
+    QueuePrediction* entry=nullptr;
+    if (queuePredictionActive) {
+        const auto slot=(size_t)(pair-system->pairs);
+        const int32_t index=queuePredictionSlot[slot];
+        if (index>=0) {
+            queuePredictionSlot[slot]=-1; // requeues in the resolve loop query again
+            entry=&queuePredictions[(size_t)index];
+            if (!entry->valid || memcmp(entry->frames,frames,sizeof(entry->frames))!=0) entry=nullptr;
+        }
+    }
+    if (!entry) {
+        if (queuePredictionActive) ++collisionQueueFallbacks;
+        const uint32_t start=collisionSplitNow();
+        const uint64_t stepsBefore=collisionWitnessIterations;
+        const int32_t result=collisionWitnessQuery(&pair->witness,frames[0],frames[2],frames[1],frames[3],system->randomState);
+        collisionSplitMicros[1]+=collisionSplitNow()-start;++collisionSplitCounts[1];
+        collisionKindStats[3+collisionPairClass(pair)]+=collisionWitnessIterations-stepsBefore;
+        return result;
+    }
+    const auto apply=[&](CollisionWitness& witness,uint32_t& state) {
+        witness=entry->witness;
+        if (entry->pending==1) {
+            witness.first=&witness.firstGeometry->vertices[vectorRandomBounded((uint32_t)witness.firstGeometry->vertexCount,&state)];
+            witness.second=&witness.secondGeometry->vertices[vectorRandomBounded((uint32_t)witness.secondGeometry->vertexCount,&state)];
+        }
+    };
+    if (collisionSpeculationMode==2) {
+        CollisionWitness copy=pair->witness;uint32_t state=*system->randomState;
+        apply(copy,state);
+        const int32_t expected=collisionWitnessQuery(&pair->witness,frames[0],frames[2],frames[1],frames[3],system->randomState);
+        ++collisionQueueChecks;
+        if (expected!=entry->result || state!=*system->randomState || memcmp(&copy,&pair->witness,sizeof(copy))!=0)
+            ++collisionQueueMismatches;
+        return expected;
+    }
+    apply(pair->witness,*system->randomState);
+    collisionWitnessQueries+=entry->counters[0];collisionWitnessIterations+=entry->counters[1];
+    collisionWitnessRestarts+=entry->counters[2];collisionWitnessExhausted+=entry->counters[3];
+    collisionKindStats[3+collisionPairClass(pair)]+=entry->counters[1];
+    ++collisionQueuePredicted;
+    return entry->result;
+}
+
 void collisionPairQueueContact(CollisionSystem* system, CollisionPair* pair)
 {
     if (!collisionParticipantEligible(system,pair->first) || !collisionParticipantEligible(system,pair->second)) return;
@@ -660,11 +847,14 @@ void collisionPairQueueContact(CollisionSystem* system, CollisionPair* pair)
         system->result=COLLISION_SYSTEM_MISSING_OWNER;
         return;
     }
-    const float* firstFrame=first->active ? frameOf(first) : identity;
-    const float* secondFrame=second->active ? frameOf(second) : identity;
-    const float* firstPosition=first->active ? positionOf(first) : zero;
-    const float* secondPosition=second->active ? positionOf(second) : zero;
-    if (collisionWitnessQuery(&pair->witness,firstFrame,firstPosition,secondFrame,secondPosition,system->randomState)!=2) return;
+    const float* frames[4];
+    queueFrames(pair,frames);
+    const uint32_t queryStart=collisionSplitNow();
+    const int32_t queued=queueWitnessQuery(system,pair,frames);
+    collisionSplitMicros[0]+=collisionSplitNow()-queryStart;++collisionSplitCounts[0];
+    ++collisionKindStats[collisionPairClass(pair)];
+    if (queued!=2) return;
+    ++collisionKindStats[6+collisionPairClass(pair)];
     // PAL1D6744/1D6754 bypasses suppression for either static participant.
     // A suppressed moving car must still resolve contacts with the track.
     if (first->active && second->active &&
@@ -745,8 +935,10 @@ void collisionSystemFindPairs(CollisionSystem* system, CollisionParticipant* par
     }
 }
 
+void collisionWitnessMemoRelease();
 void collisionSystemDispose(CollisionSystem* system)
 {
+    collisionWitnessMemoRelease();
     while (system->contactRoot.next!=&system->contactRoot) collisionSystemDetachContact(system->contactRoot.next);
     while (system->pairRoot.next!=&system->pairRoot) collisionPairDestroy(system,system->pairRoot.next);
     // All source impact destructors have run before their pool storage dies.
@@ -881,13 +1073,30 @@ void collisionTerrainShapeDispose(CollisionSystem* system, CollisionTerrainShape
     terrain->occupied=0;
 }
 
+static void collisionSystemFindTerrainPairsBody(CollisionSystem* system, CollisionParticipant* participant);
 void collisionSystemFindTerrainPairs(CollisionSystem* system, CollisionParticipant* participant)
 {
     if (!participant->terrain) return;
+    const uint32_t start=collisionSplitNow();
+    collisionSystemFindTerrainPairsBody(system,participant);
+    collisionKindStats[15]+=collisionSplitNow()-start;++collisionKindStats[18];
+}
+static void collisionSystemFindTerrainPairsBody(CollisionSystem* system, CollisionParticipant* participant)
+{
     TerrainPolygon* candidates[48];
     size_t count=0;
     TerrainSurface* surface=participant->terrain;
     CollisionShape* shape=participant->shape;
+    // The terrain-shape pool is not modified until candidates are created
+    // below, so its occupied polygons are gathered once into a compact list
+    // (same membership answer as scanning every slot per polygon).
+    const TerrainPolygon* occupied[160];
+    size_t occupiedCount=0;
+    const TerrainPolygon** occupiedList=occupied;
+    std::vector<const TerrainPolygon*> occupiedOverflow;
+    if (system->terrainCapacity>160) {occupiedOverflow.resize(system->terrainCapacity);occupiedList=occupiedOverflow.data();}
+    for (size_t current=0;current<system->terrainCapacity;++current)
+        if (system->terrainShapes[current].occupied) occupiedList[occupiedCount++]=system->terrainShapes[current].polygon;
     for (size_t index=0;index<surface->polygonCount;++index) {
         TerrainPolygon* polygon=surface->polygons[index];
         // The original candidate predicate is (not resident && XY overlap &&
@@ -896,9 +1105,10 @@ void collisionSystemFindTerrainPairs(CollisionSystem* system, CollisionParticipa
         // scanning the fixed terrain cache for every distant polygon, while
         // preserving the source's polygon order, 48-entry limit and contacts.
         if (!vectorBoundsOverlaps2(shape->minimum,shape->maximum,polygon->minimum,polygon->maximum)) continue;
+        ++collisionKindStats[17];
         int exists=0;
-        for (size_t current=0;current<system->terrainCapacity;++current)
-            if (system->terrainShapes[current].occupied && system->terrainShapes[current].polygon==polygon) exists=1;
+        for (size_t current=0;current<occupiedCount;++current)
+            if (occupiedList[current]==polygon) {exists=1;break;}
         if (exists) continue;
         if (!collisionShapeCrossesPlane(shape,polygon->plane,polygon->plane[3])) continue;
         if (count<48) candidates[count++]=polygon;
@@ -919,6 +1129,7 @@ void collisionSystemFindTerrainPairs(CollisionSystem* system, CollisionParticipa
         if (id<0) {system->result=COLLISION_SYSTEM_PARTICIPANT_CAPACITY;return;}
         const CollisionSystemResult result=collisionTerrainShapeInitialize(system,&system->terrainShapes[slot],
                                                                            surface->topology,candidates[i],id);
+        ++collisionKindStats[16];
         if (result!=COLLISION_SYSTEM_OK) {system->result=result;return;}
     }
 }
@@ -1320,4 +1531,18 @@ bool carCollisionAllowsControl(const CarCollisionState *collision)
 {
     if (collision->policy->collisionDisabled || collision->policy->secondaryCollisionDisabled) return false;
     return collisionShapeAllowsContact(collision->shape);
+}
+
+namespace {
+// frames[0..3]: first frame, second frame, first position, second position
+// (the same selection collisionPairQueueContact has always made).
+void queueFrames(const CollisionPair* pair,const float* frames[4])
+{
+    const CollisionShape* first=pair->first->shape;
+    const CollisionShape* second=pair->second->shape;
+    frames[0]=first->active ? frameOf(first) : identity;
+    frames[1]=second->active ? frameOf(second) : identity;
+    frames[2]=first->active ? positionOf(first) : zero;
+    frames[3]=second->active ? positionOf(second) : zero;
+}
 }

@@ -1,4 +1,7 @@
+#include <atomic>
+#include <algorithm>
 #include "indep/inc/Collision.hpp"
+#include <array>
 #include "indep/inc/Contact.hpp"
 #include "indep/inc/VoronoiClip.hpp"
 #include "indep/inc/Smokeable.hpp"
@@ -8,6 +11,10 @@
 #include "indep/inc/World.hpp"
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Player.hpp"
+std::array<double,4> worldCollisionSubPhaseMs{};
+// Diagnostic split of collisionSystemStep: obsolete+find, queue, resolve loop, tail.
+void collisionWitnessMemoTick();
+std::array<double,4> worldCollisionSolveMs{};
 #include "indep/inc/World.hpp"
 #include "indep/inc/RaceCoordinator.hpp"
 #include "indep/inc/Race.hpp"
@@ -40,6 +47,237 @@
 #include <cassert>
 #include <cstdio>
 
+#include "indep/inc/Skids.hpp"
+#include "indep/inc/PhysicsCar.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+void collisionHelperRun(unsigned count,void (*function)(void*,unsigned),void* context);
+unsigned collisionHelperPoolSize();
+extern std::atomic<uint32_t> terrainTopologyAcquireFailures;
+extern int diagFineTimers;
+extern std::array<std::uint32_t,8> carMoverModeCalls;
+
+// Parallel participant capture: 0 serial, 1 parallel (default), 2 parallel +
+// per-step car state hash, 3 serial + hash (PC: participants_hash.txt; Vita
+// parallel_capture_off.txt = 0). AI mover steps (mellow/traffic/cop/belt/
+// delivery/null) touch only their own car, so they run on the collision
+// helpers first; everything order-dependent (skid trail ops, the capture
+// tail, collision notify, bounds, physics cars, breakables) then runs
+// serially in the original order. Rockets read other cars, so any active
+// munition keeps the whole loop serial.
+int worldParallelCapture=[] {
+#if !defined(__vita__)
+    if (const char* text=std::getenv("HP2_PARALLEL_CAPTURE")) return std::atoi(text);
+#endif
+    return 1;
+}();
+uint64_t worldParallelCaptureStats[5]{}; // parallel loops, parallel movers, serial loops, terrain-full disables, munition steps
+int worldParallelMunitionPrefix=1; // Vita munition_prefix_off.txt
+// Task claim order: 0 participant order, 1 largest last-step cost first
+// (default; needs the host clock). Order never changes results: each task
+// only touches its own car, and the commit pass below runs in participant
+// order. Vita parallel_order.txt "<mode>"; PC env HP2_PARALLEL_ORDER.
+int worldParallelOrder=[] {
+#if !defined(__vita__)
+    if (const char* text=std::getenv("HP2_PARALLEL_ORDER")) return std::atoi(text);
+#endif
+    return 1;
+}();
+extern uint32_t (*collisionWitnessClockMicros)();
+namespace {
+uint32_t parallelOrderClock()
+{
+    if (collisionWitnessClockMicros) return collisionWitnessClockMicros();
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
+
+namespace {
+struct ParallelCaptureTask {
+    CollisionParticipant* participant;
+    float rewind;
+    float advanced;
+    int tail;
+    PhysicsStepContext step;
+    WheelTrailRecorder recorder;
+    std::exception_ptr failure;
+};
+struct ParallelCaptureBatch {
+    // Tasks persist across steps (recorder capacity is reused, no per-step
+    // allocation); only the first `used` are live.
+    std::vector<ParallelCaptureTask> tasks;
+    size_t used=0;
+    std::vector<int> slot; // participant index -> task index or -1
+    std::vector<unsigned> order; // claim index -> task index
+    uint32_t cost[COLLISION_ID_COUNT]{}; // last measured task microseconds, by shape id
+    bool timed=false;
+};
+// Bit pattern no substep writes (a quiet NaN payload): marks "not written".
+constexpr uint32_t parallelStepUnwritten=0x7fc0beefu;
+
+void runParallelCapture(void* context,unsigned index)
+{
+    auto& batch=*static_cast<ParallelCaptureBatch*>(context);
+    auto& task=batch.tasks[batch.order[index]];
+    const uint32_t started=batch.timed ? parallelOrderClock():0u;
+    CarMovement* movement=task.participant->movement;
+    PhysicsCarEnvironment* environment=movement->bindings.environment;
+    PhysicsStepContext* shared=environment->stepContext;
+    memcpy(&task.step.lastSubstepElapsed,&parallelStepUnwritten,sizeof(float));
+    environment->stepContext=&task.step;
+    wheelTrailRecorder=&task.recorder;
+    try {
+        collisionShapeCapture(task.participant->shape,task.rewind);
+        task.advanced=carMovementCaptureMove(movement,task.rewind,&task.tail);
+    } catch (...) {task.failure=std::current_exception();}
+    wheelTrailRecorder=nullptr;
+    environment->stepContext=shared;
+    if (batch.timed) {
+        const int16_t id=task.participant->shape->id;
+        if (id>=0 && id<COLLISION_ID_COUNT) batch.cost[id]=parallelOrderClock()-started;
+    }
+}
+
+void hashParticipants(const CollisionSystem* system,CollisionParticipant* const* active,size_t count,float elapsed)
+{
+#if !defined(__vita__)
+    static FILE* file=std::fopen("participants_hash.txt","w");
+    static uint64_t step=0;
+    if (!file) return;
+    uint64_t hash=1469598103934665603ull;
+    auto mix=[](uint64_t& value,const void* data,size_t size) {
+        const auto* bytes=static_cast<const unsigned char*>(data);
+        for (size_t i=0;i<size;++i) {value^=bytes[i];value*=1099511628211ull;}
+    };
+    size_t cars=0;
+    char perCar[COLLISION_ID_COUNT*12+1];size_t used=0;perCar[0]=0;
+    for (size_t index=0;index<count;++index) {
+        const CollisionParticipant* participant=active[index];
+        if (!participant->movement) continue;
+        ++cars;
+        uint64_t own=1469598103934665603ull;
+        const VehicleState* state=participant->movement->bindings.state;
+        mix(own,state->position,4*sizeof(float));
+        mix(own,state->wheelSideOffset,offsetof(VehicleState,engineSoundRpm)-offsetof(VehicleState,wheelSideOffset));
+        mix(own,participant->shape->previousFrame,sizeof(participant->shape->previousFrame));
+        mix(own,&participant->movement->mode,sizeof(participant->movement->mode));
+        mix(hash,&own,sizeof(own));
+        if (used+16<sizeof(perCar)) used+=static_cast<size_t>(std::snprintf(perCar+used,sizeof(perCar)-used," %d:%04x",
+            static_cast<int>(participant->movement->mode),static_cast<unsigned>(own&0xffffu)));
+    }
+    mix(hash,&system->result,sizeof(system->result));
+    std::fprintf(file,"%llu %zu %016llx e=%a%s\n",static_cast<unsigned long long>(step++),cars,
+        static_cast<unsigned long long>(hash),static_cast<double>(elapsed),perCar);
+    if ((step&63u)==0) std::fflush(file);
+#else
+    (void)system;(void)active;(void)count;(void)elapsed;
+#endif
+}
+
+// Returns false (nothing run) when fewer than two movers qualify.
+bool advanceParticipantsParallel(CollisionSystem* system,CollisionParticipant* const* active,
+    size_t count,float elapsed,size_t parallelLimit)
+{
+    static ParallelCaptureBatch batch;
+    batch.used=0;batch.slot.assign(count,-1);
+    for (size_t index=0;index<parallelLimit;++index) {
+        CollisionParticipant* participant=active[index];
+        if (!participant->movement || !participant->shape->active) continue;
+        if (!carMovementCaptureParallelEligible(participant->movement)) continue;
+        batch.slot[index]=static_cast<int>(batch.used);
+        if (batch.used==batch.tasks.size()) batch.tasks.emplace_back();
+        auto& task=batch.tasks[batch.used++];
+        task.participant=participant;task.rewind=elapsed;task.advanced=0.0f;task.tail=0;
+        task.failure=nullptr;task.recorder.ops.clear();
+    }
+    if (batch.used<2) return false;
+    // Only independent owners may run together. Keep unusual/replay bindings
+    // that alias a car's state or environment on the original serial path.
+    for(size_t first=0;first<batch.used;++first)for(size_t second=0;second<first;++second) {
+        const auto& a=batch.tasks[first].participant->movement->bindings;
+        const auto& b=batch.tasks[second].participant->movement->bindings;
+        if(a.state==b.state || a.environment==b.environment)return false;
+    }
+    batch.order.resize(batch.used);
+    for (size_t index=0;index<batch.used;++index) batch.order[index]=static_cast<unsigned>(index);
+    batch.timed=worldParallelOrder==1;
+    if (batch.timed) {
+        const auto costOf=[](unsigned task) {
+            const int16_t id=batch.tasks[task].participant->shape->id;
+            return id>=0 && id<COLLISION_ID_COUNT ? batch.cost[id]:0u;
+        };
+        // Stable insertion sort (no allocation; ~15 movers): equal costs
+        // keep participant order.
+        for (size_t i=1;i<batch.used;++i) {
+            const unsigned task=batch.order[i];const uint32_t cost=costOf(task);
+            size_t j=i;
+            while (j>0 && costOf(batch.order[j-1])<cost) {batch.order[j]=batch.order[j-1];--j;}
+            batch.order[j]=task;
+        }
+    }
+    const uint32_t failuresBefore=terrainTopologyAcquireFailures.load(std::memory_order_relaxed);
+    collisionHelperRun(static_cast<unsigned>(batch.used),runParallelCapture,&batch);
+    if (terrainTopologyAcquireFailures.load(std::memory_order_relaxed)!=failuresBefore) {
+        // A full terrain cache: from here on, serial order decides who misses.
+        worldParallelCapture=0;++worldParallelCaptureStats[3];
+    }
+    ++worldParallelCaptureStats[0];worldParallelCaptureStats[1]+=batch.used;
+    for (size_t index=0;index<count;++index) {
+        CollisionParticipant* participant=active[index];
+        const int slot=batch.slot[index];
+        if (slot<0) {
+            collisionParticipantCapture(system,participant,elapsed);
+        } else {
+            auto& task=batch.tasks[static_cast<size_t>(slot)];
+            if (task.failure) std::rethrow_exception(task.failure);
+            CarMovement* movement=participant->movement;
+            uint32_t bits;memcpy(&bits,&task.step.lastSubstepElapsed,sizeof(bits));
+            if (bits!=parallelStepUnwritten)
+                movement->bindings.environment->stepContext->lastSubstepElapsed=task.step.lastSubstepElapsed;
+            wheelTrailReplay(task.recorder);
+            float captured=task.advanced;
+            if (task.tail) {
+                captured=carMovementCaptureTail(movement,task.advanced);
+                if (diagFineTimers) ++carMoverModeCalls[static_cast<size_t>(movement->mode)&7u];
+            }
+            if (captured<elapsed) {
+                collisionParticipantNotify(participant,NULL);
+                carMovementCapture(movement,elapsed-captured);
+            }
+            collisionShapeUpdateBounds(system->space,participant->shape);
+            if (movement->result!=CAR_MOVEMENT_OK) system->result=COLLISION_SYSTEM_OWNER_FAILURE;
+        }
+        if (system->result!=COLLISION_SYSTEM_OK) return true;
+    }
+    return true;
+}
+}
+
+// Contact resolve tail: the two participants' re-captures (serially first
+// then second) run their moves on the helpers together, then commit in that
+// order (exact by the same per-car isolation; Vita resolve_parallel_off.txt,
+// PC HP2_PARALLEL_RESOLVE=0). Returns false (nothing run) if not eligible.
+int worldParallelResolve=[] {
+#if !defined(__vita__)
+    if (const char* text=std::getenv("HP2_PARALLEL_RESOLVE")) return std::atoi(text);
+#endif
+    return 1;
+}();
+uint64_t worldParallelResolveStats[2]{}; // parallel pairs, serial pairs
+bool worldCaptureParticipantPair(CollisionSystem* system,CollisionParticipant* first,
+    CollisionParticipant* second,float rewind)
+{
+    if (!worldParallelResolve || (worldParallelCapture!=1 && worldParallelCapture!=2) || collisionHelperPoolSize()==0 ||
+        !first->movement || !second->movement) return false;
+    CollisionParticipant* pair[2]={first,second};
+    if (advanceParticipantsParallel(system,pair,2,rewind,2)) {++worldParallelResolveStats[0];return true;}
+    ++worldParallelResolveStats[1];
+    return false;
+}
+
 // Original World::DoTimestepMove PAL14D898..14D940. Freeze the active
 // traversal before running any concrete mover/lifetime owner.
 CollisionSystemResult worldServicesAdvanceParticipants(CollisionSystem* system, float elapsed)
@@ -54,10 +292,30 @@ CollisionSystemResult worldServicesAdvanceParticipants(CollisionSystem* system, 
             return system->result=COLLISION_SYSTEM_MISSING_OWNER;
         active[count++]=participant;
     }
+    const bool hash=worldParallelCapture==2 || worldParallelCapture==3;
+    bool parallel=(worldParallelCapture==1 || worldParallelCapture==2) && collisionHelperPoolSize()>0;
+    // A munition (rocket, spike strip...) reads other cars while it moves:
+    // only the movers before the first one in step order may run ahead (in
+    // the serial order they also move before it); it and everything after
+    // run serially in order (worldParallelMunitionPrefix=0: whole loop serial).
+    size_t parallelLimit=count;
+    if (parallel)
+        for (size_t index=0;index<count;++index)
+            if (active[index]->breakable && active[index]->breakable->munition) {
+                parallelLimit=index;++worldParallelCaptureStats[4];
+                if (!worldParallelMunitionPrefix) parallel=false;
+                break;
+            }
+    if (parallel && advanceParticipantsParallel(system,active,count,elapsed,parallelLimit)) {
+        if (hash) hashParticipants(system,active,count,elapsed);
+        return system->result;
+    }
+    ++worldParallelCaptureStats[2];
     for (size_t index=0;index<count;++index) {
         collisionParticipantCapture(system,active[index],elapsed);
         if (system->result!=COLLISION_SYSTEM_OK) return system->result;
     }
+    if (hash) hashParticipants(system,active,count,elapsed);
     return COLLISION_SYSTEM_OK;
 }
 
@@ -349,15 +607,28 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
         return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
 
     finishPhase(&WorldStepProfile::driveMs);
+    // Collision sub-phases (diagnostic): pre-step, participants, solve, post-step.
+    auto subStart=profile?ProfileClock::now():ProfileClock::time_point{};
+    const auto subPhase=[&](int index) {
+        if(!profile)return;
+        const auto now=ProfileClock::now();
+        worldCollisionSubPhaseMs[index]+=std::chrono::duration<double,std::milli>(now-subStart).count();
+        subStart=now;
+    };
     for (int32_t index = 0; index < world->totalCars; ++index)
         if (carFramePreStep(simulation->frames[index], elapsed) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
-    if (worldServicesAdvanceParticipants(collisions, elapsed) != COLLISION_SYSTEM_OK ||
-        collisionSystemStep(collisions, elapsed) != COLLISION_SYSTEM_OK)
+    subPhase(0);
+    if (worldServicesAdvanceParticipants(collisions, elapsed) != COLLISION_SYSTEM_OK)
         return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
+    subPhase(1);
+    if (collisionSystemStep(collisions, elapsed) != COLLISION_SYSTEM_OK)
+        return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
+    subPhase(2);
     for (int32_t index = 0; index < world->totalCars; ++index)
         if (carFramePostStep(simulation->frames[index], elapsed) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
+    subPhase(3);
     finishPhase(&WorldStepProfile::collisionMs);
 
     const auto effectsStart=phaseStart;
@@ -636,6 +907,11 @@ uint16_t worldCalculateDebugChecksum(World* world, uint32_t seed,
     return (uint16_t)(checksum + (checksum >> 16));
 }
 
+void collisionSpeculationArm(int on);
+extern uint64_t collisionKindStats[20];
+int collisionPairClass(const CollisionPair* pair);
+extern uint64_t collisionSplitMicros[8],collisionSplitCounts[8];
+uint32_t collisionSplitNow();
 CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed)
 {
     (void)elapsed;
@@ -647,19 +923,40 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
         if (collisionPairObsolete(system,pair)) collisionPairDestroy(system,pair);
         pair=next;
     }
+    // Speculative witness helpers poll only for the duration of the solve.
+    struct SpeculationScope {
+        SpeculationScope() {collisionSpeculationArm(1);}
+        ~SpeculationScope() {collisionSpeculationArm(0);}
+    } speculationScope;
+    collisionWitnessMemoTick();
+    using SolveClock=std::chrono::steady_clock;
+    auto solveMark=SolveClock::now();
+    const auto solvePhase=[&](int index) {
+        const auto now=SolveClock::now();
+        worldCollisionSolveMs[index]+=std::chrono::duration<double,std::milli>(now-solveMark).count();
+        solveMark=now;
+    };
     for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next)
         if (shape->active && shape->dirty) collisionSystemFindPairs(system,system->participants[shape->id]);
+    solvePhase(0);
+    collisionPairPredictQueue(system);
     for (pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next) {
         pair->processedCount=0;
         collisionPairQueueContact(system,pair);
-        if (system->result!=COLLISION_SYSTEM_OK) return system->result;
+        if (system->result!=COLLISION_SYSTEM_OK) {collisionPairPredictQueueEnd(system);return system->result;}
     }
+    collisionPairPredictQueueEnd(system);
+    solvePhase(1);
     system->responseIterations=0;
     while (system->contactRoot.next!=&system->contactRoot && system->responseIterations<20) {
         CollisionQueuedContact* contact=system->contactRoot.next;
         CollisionParticipant* first=contact->pair->first;
         CollisionParticipant* second=contact->pair->second;
+        const uint32_t resolveStart=collisionSplitNow();
+        const int pairClass=collisionPairClass(contact->pair);
         collisionContactResolve(system,contact);
+        collisionSplitMicros[4]+=collisionSplitNow()-resolveStart;++collisionSplitCounts[4];
+        collisionKindStats[9+pairClass]+=collisionSplitNow()-resolveStart;++collisionKindStats[12+pairClass];
         if (system->result!=COLLISION_SYSTEM_OK) return system->result;
         ++contact->pair->processedCount;
         if (first->shape->active) collisionQueueRemoveShape(system,first->shape);
@@ -675,15 +972,20 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
             else if (owner->shape->active && owner->shape->dirty) affected[affectedCount++]=owner;
         }
         ++system->responseIterations;
+        const uint32_t pairsStart=collisionSplitNow();
         for (size_t index=0;index<affectedCount;++index) collisionSystemFindPairs(system,affected[index]);
+        collisionSplitMicros[5]+=collisionSplitNow()-pairsStart;++collisionSplitCounts[5];
+        if (affectedCount) collisionPairPredictQueue(system,affected,affectedCount);
         for (pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next)
             if (pair->processedCount<2)
                 for (size_t index=0;index<affectedCount;++index)
                     if (pair->first==affected[index] || pair->second==affected[index]) {
                         collisionPairQueueContact(system,pair);
                     }
+        collisionPairPredictQueueEnd(system);
         if (system->result!=COLLISION_SYSTEM_OK) return system->result;
     }
+    solvePhase(2);
     while (system->contactRoot.next!=&system->contactRoot) collisionSystemDetachContact(system->contactRoot.next);
     // PAL14DC58..14DC8C traverses the live collision list, including
     // expanded pool blocks. Save next before the actual destructor unlinks.
@@ -694,6 +996,8 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
         if (!((float)ticks*0.0002500000118743628f<0.3f)) collisionSystemRemoveImpact(system,impact->pair);
         impact=next;
     }
+    solvePhase(3);
+    ++collisionSplitCounts[7];
     return system->result;
 }
 

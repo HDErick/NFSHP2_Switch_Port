@@ -18,9 +18,5 @@ jobs:
         with:
           node-version: '24'
       - run: node --test installer/tests/*.test.mjs
-      - name: Check native quality transitions and reflection cadence
-        run: |
-          g++ -std=c++17 -I. -D__SWITCH__ tools/tests/native_quality.cpp -o /tmp/test-switch
-          /tmp/test-switch
-          g++ -std=c++17 -I. -D__SWITCH__ -D__SWITCH2__ tools/tests/native_quality.cpp -o /tmp/test-switch2
-          /tmp/test-switch2
+      - name: Check CPU rendering, collision helpers, async decoding and quality policies
+        run: bash tools/tests/run-cpu-tests.sh

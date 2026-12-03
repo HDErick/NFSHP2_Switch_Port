@@ -46,6 +46,13 @@ inline float nativeViewDistanceScale(std::int32_t viewId) noexcept
         viewId==1 || viewId==2 ? nativeRenderSettings().drawDistanceScale:1.0f;
 }
 
+inline float nativeVehicleVisibilityDistanceScale(std::int32_t viewId) noexcept
+{
+    // Reduced scenery must not shrink the car's authored four-pixel visibility
+    // range. Preserve optional extended ranges without making mesh LOD coarser.
+    return std::max(1.0f,nativeViewDistanceScale(viewId));
+}
+
 // Updated only at application-frame boundaries, before scene workers run.
 struct NativeSceneQuality {
     float sceneryLod,vehicleLod,highDetailSurface,nearDetailEnter,nearDetailExit;
@@ -73,7 +80,7 @@ inline bool configureNativeFrameLimitQuality(int limit) noexcept {
 #endif
 }
 
-inline constexpr std::uint32_t nativeGpuSceneryClipMaximumStrips=32;
+inline constexpr std::uint32_t nativeGpuSceneryClipMaximumStrips=512;
 
 } // namespace hp2
 #endif

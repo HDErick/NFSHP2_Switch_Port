@@ -1225,8 +1225,8 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
     auto pixels=ecstasyViewSourcePositionPixelSize(&view,position,3.0f);
     if (presentationLayout==3)pixels=convertFloatToInt32(static_cast<float>(pixels)*0.699999988079071f);
     auto visibilityPixels=pixels;
-    const float distanceScale=hp2::nativeViewDistanceScale(view.id);
-    if(distanceScale!=1.0f) {
+    const float distanceScale=hp2::nativeVehicleVisibilityDistanceScale(view.id);
+    if(distanceScale>1.0f) {
         visibilityPixels=ecstasyViewNativePositionPixelSize(&view,position,3.0f,1);
         if(presentationLayout==3)visibilityPixels=convertFloatToInt32(static_cast<float>(visibilityPixels)*0.699999988079071f);
     }

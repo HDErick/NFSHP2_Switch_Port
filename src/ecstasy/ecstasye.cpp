@@ -1847,12 +1847,21 @@ const EcstasyDrawInstance& EcstasyFrame::CaptureInstance(const float localToWorl
     const CarCinematicScreen& view,const SceneLightContext* lightContext)
 {
     Require(phase_==Phase::Building && localToWorld && view.matricesCalculated,"Draw instance lost its active capture, transform or projection");
+    if(!lightContext && plainInstance_ &&
+        std::memcmp(plainLocalToWorld_.data(),localToWorld,16*sizeof(float))==0 &&
+        std::memcmp(plainWorldToClip_.data(),view.matrices.worldToClip,16*sizeof(float))==0)
+        return *plainInstance_;
     if(liveInstances_==capturedInstances_.size())capturedInstances_.emplace_back();
     auto& instance=capturedInstances_[liveInstances_];
     eMulMatrix(instance.localToClip.data(),localToWorld,view.matrices.worldToClip);
     if(lightContext)instance.lightContext=*lightContext;
     else instance.lightContext.reset();
     ++liveInstances_;
+    if(!lightContext) {
+        plainInstance_=&instance;
+        std::copy_n(localToWorld,16,plainLocalToWorld_.begin());
+        std::copy_n(view.matrices.worldToClip,16,plainWorldToClip_.begin());
+    }
     return instance;
 }
 
@@ -2127,10 +2136,16 @@ void EcstasyFrame::AttachSolidPolys()
     const TextureInfo* previousTexture=nullptr;
     const EcstasyRenderTarget* previousSampled=nullptr;
     std::size_t previousChain=noCommand;
+    attachKeyScratch_.resize(commands_.size()-pendingAlphaBegin_);
     for(auto index=pendingAlphaBegin_;index<commands_.size();++index) {
         const auto& command=commands_[index];
         const auto* texture=command.orderingTexture ? command.orderingTexture:command.texture;
-        const auto* sampled=texture ? nullptr:command.sampledTarget;
+        attachKeyScratch_[index-pendingAlphaBegin_]={texture,texture ? nullptr:command.sampledTarget,command.target};
+    }
+    for(auto index=pendingAlphaBegin_;index<commands_.size();++index) {
+        const auto& command=attachKeyScratch_[index-pendingAlphaBegin_];
+        const auto* texture=command.texture;
+        const auto* sampled=command.sampled;
         Require((texture || sampled) && command.target && command.target->id>=0 && command.target->id<15,
             "Solid texture chain lost its original image or target");
         std::size_t chainIndex=previousChain;
@@ -3041,10 +3056,10 @@ EcstasyReflectionVertex EcstasyReflectVertex(const SceneLightContext& context,
 }
 
 bool EcstasyFrame::RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const EditorMarkerModel& model,
-    const float localToWorld[16],const CarCinematicScreen& view,const SceneLightContext* lightContext)
+    const float localToWorld[16],const CarCinematicScreen& view,const SceneLightContext* lightContext,std::int32_t worldFrames)
 {
     const auto* solid=model.solid;
-    if(!solid || !solid->geometry || model.replacement || solid->rigidAnimation ||
+    if(!solid || !solid->geometry || model.replacement || (solid->rigidAnimation && worldFrames==INT32_MIN) ||
         solid->vertexAnimation || (solid->renderFlags&0x1000u) ||
         dashboardProjection_ || !zWriteEnabled_)return false;
 
@@ -3058,7 +3073,7 @@ bool EcstasyFrame::RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const Edit
         batch.textureRevision=0;
         batch.geometry=&geometry;
         batch.eligible=true;
-        batch.bindings.clear();batch.strips.clear();
+        batch.bindings.clear();batch.strips.clear();batch.runs.clear();batch.runStrips.clear();
         for(const auto& binding:geometry.textures)batch.bindings.push_back(binding.texture);
         for(const auto& strip:geometry.strips) {
             if((strip.flags&0x400u) || strip.positions.size()<3)continue;
@@ -3069,7 +3084,7 @@ bool EcstasyFrame::RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const Edit
                 batch.eligible=false;
                 break;
             }
-            batch.strips.push_back({&strip,texture,
+            batch.Append({&strip,texture,
                 static_cast<std::uint32_t>(strip.flags)|(texture->drawFlag4Enabled?4u:0u)});
         }
         batch.textureRevision=revision;
@@ -3077,6 +3092,19 @@ bool EcstasyFrame::RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const Edit
     if(!batch.eligible || std::any_of(batch.strips.begin(),batch.strips.end(),
         [](const auto& strip) {return !strip.texture->pixels.Data();}))return false;
 
+    // Match RenderModel's authored rigid animation, including expiration.
+    float animated[16];
+    if(solid->rigidAnimation && model.rigidAnimationStart) {
+        auto& live=const_cast<EditorMarkerModel&>(model);
+        const auto time=editorMarkerModelRigidAnimationTime(&live,worldFrames);
+        if(time<0)live.rigidAnimationStart=0;
+        else {
+            float sample[16];
+            Require(editorMarkerRigidAnimationMatrixAtTime(solid->rigidAnimation,sample,time)!=0,
+                "Rigid model animation has no authored frame");
+            eMulMatrix(animated,sample,localToWorld);localToWorld=animated;
+        }
+    }
     Require(phase_==Phase::Building && view.target && view.target->enabled && view.matricesCalculated,
         "Opaque scenery batch lost its live view");
     EcstasyDrawCommand command;
@@ -3088,7 +3116,8 @@ bool EcstasyFrame::RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const Edit
     const auto* root=model.resources && model.resources->catalogueRoot ?
         model.resources->catalogueRoot:model.resources;
     const auto* fallback=root?root->defaultLightMaterial:nullptr;
-    for(const auto& strip:batch.strips) {
+    for(const auto& run:batch.runs) {
+        const auto& strip=batch.strips[run.first];
         if(command.texture!=strip.texture) {
             command.texture=strip.texture;
             command.clipToScreen=&CaptureMaterialProjection(*strip.texture,projection);
@@ -3099,6 +3128,13 @@ bool EcstasyFrame::RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const Edit
         if(!material)material=fallback;
         command.lightMaterial=material && inGameMaterials_ && material->inGameVariant ?
             material->inGameVariant.get():material;
+        command.sceneryRunCount=0;command.sceneryRunFirst=0;
+        if(run.count>1) {
+            command.sceneryRunFirst=static_cast<std::uint32_t>(sceneryRunStrips_.size());
+            command.sceneryRunCount=static_cast<std::uint16_t>(run.count);
+            sceneryRunStrips_.insert(sceneryRunStrips_.end(),batch.runStrips.begin()+run.first,
+                batch.runStrips.begin()+run.first+run.count);
+        }
         commands_.push_back(command);
     }
     if(reused)reusedOpaqueSceneryStrips_+=batch.strips.size();
@@ -3686,7 +3722,7 @@ void EcstasyFrame::BeginNextFrame()
 void EcstasyFrame::Release() noexcept
 {
     textureAnimationResources_=nullptr;environmentCameraFaces_=0;
-    commands_.clear();pendingAlphaCommands_.clear();orderingScratch_.clear();visibleScratch_.clear();depthTransfers_.clear();
+    commands_.clear();sceneryRunStrips_.clear();attachKeyScratch_.clear();plainInstance_=nullptr;pendingAlphaCommands_.clear();orderingScratch_.clear();visibleScratch_.clear();depthTransfers_.clear();
     modelStripScratch_.clear();modelTextureScratch_.clear();
     for(auto& chunk:modelCaptureScratch_) {
         chunk.commands.clear();chunk.animatedStrips.clear();chunk.alphaGroups=0;
@@ -5596,6 +5632,8 @@ using VkNativeDrawPush = NativeVulkanDrawPush;
 // no CPU job evaluates lighting or reflection for the native Vulkan path.
 struct VkSolidStripJob {
     const EcstasyDrawCommand* draw{};
+    const EditorMarkerSolidGeometry::Strip* strip{};
+    const EditorMarkerSolidGeometry::Strip* Strip() const noexcept {return strip ? strip:draw->strip;}
     std::uint32_t destination{};
     std::array<float,2> scroll{},lod{};
     std::uint32_t glyphBoundsIndex{};
@@ -5692,7 +5730,7 @@ VkSolidTopology DecodeNativeSolidTopology(const EditorMarkerSolidGeometry::Strip
 // a separately captured draw record, including on cache-capacity misses.
 void PrepareNativeSolidStripVertices(const VkSolidStripJob& job,VkVertex* output)
 {
-    const auto& strip=*job.draw->strip;
+    const auto& strip=*job.Strip();
     for(std::size_t ordinal=0;ordinal<job.count;++ordinal) {
         const auto index=job.sourceOrder[ordinal];const auto packed=strip.colors[index];
         auto& vertex=output[job.destination+ordinal];
@@ -6005,26 +6043,32 @@ public:
         // presenter still waits before any GPU allocation, upload or reuse.
         // No current-Gather slot is recycled, even under cache pressure.
         if(gather<=gather_) {
-            sources_.clear();recency_.clear();free_.clear();
+            sources_.clear();recency_.clear();free_.clear();frameSources_.fill(nullptr);
             for(std::size_t at=entries_.size();at;--at) {
                 entries_[at-1].reset();free_.push_back(static_cast<std::uint32_t>(at-1));
             }
         }
-        gather_=gather;active_.clear();frameEntries_.fill(nullptr);frameSources_.fill(nullptr);
+        gather_=gather;active_.clear();frameEntries_.fill(nullptr);
         validations_.clear();validationsReady_=false;
         while(!recency_.empty() && gather_-entries_[recency_.front()]->lastGather>600)
             Evict(recency_.front());
     }
     std::size_t PreparedValidationCount() const noexcept {return validationsReady_ ? validations_.size():0;}
-    void ValidateSources(const std::vector<EcstasyDrawCommand>& commands,unsigned workers) {
+    void ValidateSources(const std::vector<EcstasyDrawCommand>& commands,
+        const std::vector<const EditorMarkerSolidGeometry::Strip*>& runStrips,unsigned workers) {
         if(workers<2 || commands.size()<1024 || sources_.empty())return;
+        // This is optional parallel prevalidation, never the correctness check.
+        // Acquire still validates inline when this prescan is skipped.
+        if(validateLastQueued_<128 && (++validateSkipped_&15u)!=0)return;
         // Resolve and deduplicate all borrowed sources on the owner. The
         // workers only compare immutable bytes with separate result slots;
         // they never insert/erase cache entries or publish a generation.
         for(const auto& draw:commands) {
             if(draw.kind!=EcstasyDrawKind::SolidStrip && draw.kind!=EcstasyDrawKind::SolidReflectionStrip &&
                 draw.kind!=EcstasyDrawKind::SolidSpecularStrip)continue;
-            const auto* token=draw.strip;
+          const auto runCount=draw.sceneryRunCount ? draw.sceneryRunCount:1u;
+          for(std::uint32_t at=0;at<runCount;++at) {
+            const auto* token=draw.sceneryRunCount ? runStrips[draw.sceneryRunFirst+at]:draw.strip;
             if(!token || token->nativeVertexRevision)continue;
             // Malformed or cropped-out commands keep their existing Gather
             // validation point. Do not add a failure for a draw that would
@@ -6035,7 +6079,9 @@ public:
             if(!source || source->validatedGather==gather_ || source->queuedValidationGather==gather_)continue;
             const auto index=validations_.size();validations_.push_back({source,token,false});
             source->queuedValidation=index;source->queuedValidationGather=gather_;
+          }
         }
+        validateLastQueued_=validations_.size();
         if(validations_.size()<512)return;
         RunNativeSceneJobs(validations_.size(),[&](std::size_t index) {
             auto& validation=validations_[index];
@@ -6048,7 +6094,7 @@ public:
     VkResidentGeometryEntry* Acquire(VkSolidStripJob& job,bool& prepare) {
         prepare=false;VkResidentGeometryKey key;
         if(!Capacity() || !NativeResidentGeometryKey(job,key))return nullptr;
-        const auto* token=job.draw->strip;
+        const auto* token=job.Strip();
         const auto identity=reinterpret_cast<std::uintptr_t>(token);
         const auto hash=(identity>>4)^(identity>>12)^(identity>>20)^
             (static_cast<std::size_t>(key.words[1])*0x9e3779b9u)^key.words[0]^key.words[2];
@@ -6171,7 +6217,8 @@ private:
         sources_.erase(token);
     }
     void Touch(VkResidentGeometryEntry& entry) {
-        if(entry.lastGather!=gather_) {active_.push_back(entry.slot);entry.lastGather=gather_;}
+        if(entry.lastGather==gather_)return;
+        active_.push_back(entry.slot);entry.lastGather=gather_;
         recency_.splice(recency_.end(),recency_,entry.recency);
     }
     void Evict(std::uint32_t slot) {
@@ -6190,10 +6237,12 @@ private:
     std::uint64_t gather_{};
     std::uint64_t nextIndexToken_{};
     std::vector<std::unique_ptr<VkResidentGeometryEntry>> entries_;
-    std::array<VkResidentGeometryEntry*,1024> frameEntries_{};
-    std::array<VkResidentGeometrySource*,1024> frameSources_{};
+    std::array<VkResidentGeometryEntry*,8192> frameEntries_{};
+    std::array<VkResidentGeometrySource*,8192> frameSources_{};
     std::vector<Validation> validations_;
     bool validationsReady_{};
+    std::size_t validateLastQueued_{~std::size_t(0)};
+    std::uint32_t validateSkipped_{};
     std::vector<std::uint32_t> free_,active_;
     std::list<std::uint32_t> recency_;
     std::unordered_map<const EditorMarkerSolidGeometry::Strip*,std::unique_ptr<VkResidentGeometrySource>> sources_;
@@ -6287,7 +6336,8 @@ private:
         return std::find_if(free_.begin(),free_.end(),[&](const auto& range){return range.second>=count;});
     }
     void Touch(Entries::iterator entry) {
-        if(entry->lastGather!=gather_) {active_.push_back(&*entry);entry->lastGather=gather_;}
+        if(entry->lastGather==gather_)return;
+        active_.push_back(&*entry);entry->lastGather=gather_;
         entries_.splice(entries_.end(),entries_,entry);
     }
     void EraseLookup(Entries::iterator entry) {
@@ -7380,6 +7430,7 @@ struct EcstasyVulkanDevice::Storage {
     // Reused across frames. Input commands belong to the sealed source frame;
     // workers only read that frame and write disjoint completed vertex slots.
     std::vector<VkSolidStripJob> nativeStripJobs;
+    std::deque<EcstasyDrawCommand> sceneryRunFallbacks;
     VkNativeFrameShading nativeFrameShading;
     std::vector<VkNativeStripWorkRange> nativeWorkRanges;
     void Gather(const EcstasyFrame& frame,
@@ -8606,7 +8657,8 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
     profile.shadowGatherMilliseconds={};
     const auto nativeWorkers=NativeSceneEffectiveHardwareConcurrency();
     const auto validateStarted=Clock::now();
-    residentGeometry.ValidateSources(frame.Commands(),nativeWorkers);
+    residentGeometry.ValidateSources(frame.Commands(),frame.SceneryRunStrips(),nativeWorkers);
+    sceneryRunFallbacks.clear();
     profile.gatherValidationMilliseconds+=std::chrono::duration<double,std::milli>(Clock::now()-validateStarted).count();
     const bool directSourcePreparation=nativeWorkers<=1;
     std::size_t nativePendingWork=0;
@@ -8758,13 +8810,14 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         batch.viewport.minDepth=lastDepthRange[0];batch.viewport.maxDepth=lastDepthRange[1];
     };
     std::array<const EcstasyDrawInstance*,1024> validatedSceneryInstances{};
-    const auto prepareSceneryPacket=[&](const EcstasyDrawCommand& draw) {
-        if(draw.kind!=EcstasyDrawKind::SolidStrip || !draw.instance || !draw.strip ||
+    const auto prepareSceneryPacket=[&](const EcstasyDrawCommand& draw,
+        const EditorMarkerSolidGeometry::Strip* runStrip,const VkDrawBatch* runTemplate,VkDrawBatch* saveTemplate) {
+        if(draw.kind!=EcstasyDrawKind::SolidStrip || !draw.instance || !runStrip ||
             !draw.texture || draw.sampledTarget || draw.orderingTexture ||
             draw.carShadow!=EcstasyCarShadow::None || !draw.target ||
             draw.target->id<0 || draw.target->id>14 ||
             draw.target->width<=0 || draw.target->height<=0)return false;
-        const auto textureIndex=resolveTexture(*draw.texture,NativeDrawClampsTexture(draw));
+        const auto textureIndex=runTemplate ? runTemplate->texture:resolveTexture(*draw.texture,NativeDrawClampsTexture(draw));
         auto& texture=textures[textureIndex];
         const auto* wire=draw.texture->descriptor->authoredRecord;
         // Scrolling materials retain the normal dynamic preparation path.
@@ -8772,7 +8825,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         const auto destination=draw.target->id>=7 ? draw.target->id:0;
         const auto& raster=rasterFor(*draw.target,destination);
         if(!raster.scissor.extent.width || !raster.scissor.extent.height)return false;
-        const auto& strip=*draw.strip;
+        const auto& strip=*runStrip;
         const auto count=strip.positions.size();
         Require(strip.textureCoordinates.size()==count && strip.colors.size()==count,
             "Original strip vertex/color/UV extents differ");
@@ -8789,7 +8842,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
                 [](float value){return std::isfinite(value);}),"Native solid projection matrix is nonfinite");
             validated=draw.instance;
         }
-        VkSolidStripJob job;job.draw=&draw;
+        VkSolidStripJob job;job.draw=&draw;job.strip=runStrip;
         job.lod={{draw.textureQScale,static_cast<std::uint8_t>(strip.autoK)*0.0625f}};
         job.lineTopology=(draw.nativeRenderEggState&EcstasyRenderEggWireframe)!=0;
         bool prepare=false;
@@ -8799,7 +8852,9 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
             (static_cast<std::uint32_t>(draw.texture->drawFlag4Enabled)<<3) |
             (static_cast<std::uint32_t>(draw.target->id==14)<<4);
         VkDrawBatch batch;
-        if(const auto* cached=sceneryPackets.Find(*resident,texture.generation,state)) {
+        if(runTemplate) {
+            batch=*runTemplate;batch.count=resident->indexCount;batch.nativeSpanCount=1;
+        } else if(const auto* cached=sceneryPackets.Find(*resident,texture.generation,state)) {
             batch=*cached;
             ++statistics.sceneryPacketHits;
         } else {
@@ -8825,7 +8880,8 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         batch.nativeClipMapping={{static_cast<float>(raster.clipScale[0]),static_cast<float>(raster.clipScale[1]),
             static_cast<float>(raster.clipOffset[0]),static_cast<float>(raster.clipOffset[1])}};
         batch.nativeTextureQScale=draw.textureQScale;
-        batch.nativeShadingIndex=nativeFrameShading.Capture(job,gatheredGlyphBounds);
+        batch.nativeShadingIndex=runTemplate ? runTemplate->nativeShadingIndex:nativeFrameShading.Capture(job,gatheredGlyphBounds);
+        if(saveTemplate)*saveTemplate=batch;
         Require(residentFrameIndices+resident->indexCount<=UINT32_MAX,
             "Native resident frame index count exceeds32-bit draw range");
         Require(gatheredResidentIndexSpans.size()<UINT32_MAX,"Native resident index span count exceeds32-bit range");
@@ -8845,7 +8901,33 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
     const bool sampleCategories=platform::nativeDiagnosticsEnabled && nextSubmission%32u==0;
     if(sampleCategories)++profile.gatherCategorySamples;
     NativeGatherCategoryTimer categoryTimer(sampleCategories ? &profile:nullptr);
-    for (const auto& draw:frame.Commands()) {
+    const auto& sourceCommands=frame.Commands();
+    const auto& runStrips=frame.SceneryRunStrips();
+    std::uint32_t runResume=0;
+    VkDrawBatch runTemplate;bool runTemplateValid=false;
+    for(std::size_t commandAt=0;commandAt<sourceCommands.size();) {
+        const EcstasyDrawCommand* current=&sourceCommands[commandAt];
+        if(current->sceneryRunCount) {
+            const auto& run=*current;
+            Require(run.sceneryRunFirst<=runStrips.size() &&
+                run.sceneryRunCount<=runStrips.size()-run.sceneryRunFirst,"Scenery run exceeds owned strip list");
+            const EcstasyDrawCommand* fallback=nullptr;
+            categoryTimer.Enter(run);
+            while(runResume<run.sceneryRunCount) {
+                const auto* strip=runStrips[run.sceneryRunFirst+runResume++];
+                if(prepareSceneryPacket(run,strip,runTemplateValid ? &runTemplate:nullptr,
+                    runTemplateValid ? nullptr:&runTemplate)) {runTemplateValid=true;continue;}
+                ++statistics.sceneryPacketFallbacks;
+                sceneryRunFallbacks.push_back(run);
+                auto& single=sceneryRunFallbacks.back();
+                single.strip=strip;single.sceneryRunCount=0;single.sceneryRunFirst=0;single.cachedOpaqueScenery=false;
+                fallback=&single;break;
+            }
+            if(runResume>=run.sceneryRunCount) {runResume=0;runTemplateValid=false;++commandAt;}
+            if(!fallback)continue;
+            current=fallback;
+        } else ++commandAt;
+        const auto& draw=*current;
         categoryTimer.Enter(draw);
         if(draw.kind==EcstasyDrawKind::SceneHistoryBoundary || draw.kind==EcstasyDrawKind::SceneHistorySource) {
             // Ordinary racing retains its single pass and does no history copy.
@@ -8857,7 +8939,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
             continue;
         }
         if(draw.cachedOpaqueScenery) {
-            if(prepareSceneryPacket(draw))continue;
+            if(prepareSceneryPacket(draw,draw.strip,nullptr,nullptr))continue;
             ++statistics.sceneryPacketFallbacks;
         }
         const auto shadowStarted=sampleShadowGather && draw.carShadow!=EcstasyCarShadow::None ?

@@ -1,4 +1,5 @@
 #include "audio.hpp"
+#include "src/NativeAsyncWorker.hpp"
 
 #include "bsound/include/NativeEnvelope.hpp"
 
@@ -13,6 +14,8 @@
 #include <stdexcept>
 #include <utility>
 #include <type_traits>
+#include <future>
+#include <optional>
 
 namespace hp2::nx {
 namespace {
@@ -21,6 +24,18 @@ constexpr unsigned sampleRate=48000;
 constexpr std::size_t framesPerBuffer=1024;
 constexpr std::size_t bufferBytes=framesPerBuffer*2*sizeof(int16_t);
 static_assert(bufferBytes==0x1000);
+
+void configureDecodeWorker()
+{
+    u64 mask{};
+    if(R_SUCCEEDED(svcGetInfo(&mask,InfoType_CoreMask,CUR_PROCESS_HANDLE,0)) && mask)
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE,-1,static_cast<u32>(mask));
+}
+
+template<class T> bool ready(const std::future<T>& result)
+{
+    return result.valid() && result.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+}
 
 struct AudioFailure {
     WorldAudioResult result;
@@ -45,7 +60,9 @@ struct Voice {
     NativeVoiceMix mix;
     NativeEnvelope envelope{};
     std::deque<std::shared_ptr<const PcmWave>> chunks;
-    std::unique_ptr<NativeJukeboxStream> music;
+    std::shared_ptr<NativeJukeboxStream> music;
+    std::future<NativeJukeboxStream::Chunk> musicRead;
+    bool musicFinished{};
     const WorldAudioStreamSource* movie{};
     Ps2AdpcmHistory movieHistory{};
     double cursor{};
@@ -60,11 +77,19 @@ struct Voice {
         chunks.push_back(std::make_shared<PcmWave>(std::move(pcm)));
     }
 
-    bool Streaming() const noexcept {return movie || (music && !music->Finished());}
+    bool Streaming() const noexcept {return movie || (music && (!musicFinished || musicRead.valid()));}
 
-    void RefillMusic()
+    void RefillMusic(NativeAsyncWorker& worker)
     {
-        if(chunks.size()<2 && music && !music->Finished())Append(music->Read().pcm);
+        if(ready(musicRead)) {
+            auto next=musicRead.get();musicFinished=next.last;
+            Append(std::move(next.pcm));
+        }
+        if(chunks.size()<2 && music && !musicFinished && !musicRead.valid()) {
+            // Only the worker accesses the stream's predictor/file cursor.
+            // A stopped/reused voice cannot destroy an in-flight stream.
+            musicRead=worker.Submit([stream=music] {return stream->Read();});
+        }
     }
 
     void RefillMovie()
@@ -130,7 +155,35 @@ struct OutputBuffer {
 
 struct AudioDevice::State {
     explicit State(bSound& sound):library(sound),queue(*sound.Driver()) {}
-    ~State() {StopOutput();}
+    ~State() {decoder.Stop();StopOutput();}
+
+    std::optional<PcmWave> DecodeStream(const WorldAudioRequest& operation)
+    {
+        auto found=streamDecodes.find(operation.sequence);
+        if(found==streamDecodes.end()) {
+            const auto source=CaptureStreamDecodeRange(operation);
+            found=streamDecodes.emplace(operation.sequence,decoder.Submit([source] {
+                return DecodeStreamRangeSnapshot(source);
+            })).first;
+        }
+        if(!ready(found->second))return std::nullopt;
+        auto result=found->second.get();streamDecodes.erase(found);
+        return result;
+    }
+
+    std::optional<NativeJukeboxStart> OpenMusic(const WorldAudioRequest& operation)
+    {
+        auto found=musicDecodes.find(operation.sequence);
+        if(found==musicDecodes.end()) {
+            const auto source=CaptureStreamDecodeRange(operation);
+            found=musicDecodes.emplace(operation.sequence,decoder.Submit([source] {
+                return PrepareJukeboxStream(source);
+            })).first;
+        }
+        if(!ready(found->second))return std::nullopt;
+        auto result=found->second.get();musicDecodes.erase(found);
+        return result;
+    }
 
     void StartOutput()
     {
@@ -257,8 +310,10 @@ struct AudioDevice::State {
 
     NativeAudioApply Apply(const WorldAudioRequest& operation)
     {
-        if(operation.instance && operation.instance->retiring && operation.kind!=WORLD_AUDIO_STOP)
+        if(operation.instance && operation.instance->retiring && operation.kind!=WORLD_AUDIO_STOP) {
+            streamDecodes.erase(operation.sequence);musicDecodes.erase(operation.sequence);
             return NativeAudioApply::Cancelled;
+        }
         switch(operation.kind) {
         case WORLD_AUDIO_INITIALIZE_DEVICE:
             StartOutput();
@@ -329,13 +384,18 @@ struct AudioDevice::State {
                 voice->opened=true;
                 voice->sequence=operation.sequence;
             } else if(operation.instance->completionKind==WORLD_AUDIO_COMPLETION_JUKEBOX) {
-                auto stream=PrepareJukeboxStream(CaptureStreamDecodeRange(operation));
+                auto decoded=OpenMusic(operation);
+                if(!decoded)return NativeAudioApply::Blocked;
+                auto stream=std::move(*decoded);
                 auto& voice=Allocate(operation,stream.first.pcm.channels);
                 voice.music=std::move(stream.stream);
+                voice.musicFinished=stream.first.last;
                 voice.Append(std::move(stream.first.pcm));
                 voice.opened=true;
             } else {
-                auto pcm=DecodeSoundStreamRange(operation);
+                auto decoded=DecodeStream(operation);
+                if(!decoded)return NativeAudioApply::Blocked;
+                auto pcm=std::move(*decoded);
                 auto& voice=Allocate(operation,pcm.channels);
                 voice.Append(std::move(pcm));
                 voice.opened=true;
@@ -344,7 +404,9 @@ struct AudioDevice::State {
         }
         case WORLD_AUDIO_APPEND_CHAIN:
         case WORLD_AUDIO_OPEN_CHAIN: {
-            auto pcm=DecodeSoundStreamRange(operation);
+            auto decoded=DecodeStream(operation);
+            if(!decoded)return NativeAudioApply::Blocked;
+            auto pcm=std::move(*decoded);
             auto* voice=Find(operation);
             if(!voice) {
                 if(operation.kind==WORLD_AUDIO_APPEND_CHAIN)
@@ -370,6 +432,7 @@ struct AudioDevice::State {
                 voice->movie=nullptr;
                 voice->movieHistory={};
                 voice->music.reset();
+                voice->musicRead={};voice->musicFinished=false;
                 voice->cursor=0;
                 if(operation.releaseDeviceVoice)*voice=Voice{};
             }
@@ -425,6 +488,9 @@ struct AudioDevice::State {
     std::array<float,framesPerBuffer*2> mixBuffer{};
     uint8_t mode{2};
     bool initialized{};
+    std::map<std::uint64_t,std::future<PcmWave>> streamDecodes;
+    std::map<std::uint64_t,std::future<NativeJukeboxStart>> musicDecodes;
+    NativeAsyncWorker decoder{configureDecodeWorker};
 };
 
 AudioDevice::AudioDevice()=default;
@@ -445,7 +511,7 @@ WorldAudioResult AudioDevice::Pump()
     if(!state_)return WORLD_AUDIO_INVALID_BINDING;
     try {
         const auto decodeStarted=std::chrono::steady_clock::now();
-        for(auto& voice:state_->voices)voice.RefillMusic();
+        for(auto& voice:state_->voices)voice.RefillMusic(state_->decoder);
         const auto commandsStarted=std::chrono::steady_clock::now();
         state_->statistics.decodeMilliseconds+=std::chrono::duration<double,std::milli>(commandsStarted-decodeStarted).count();
         check(state_->commands.Pump(state_->queue,256,[this](const auto& request) {
@@ -477,6 +543,7 @@ WorldAudioResult AudioDevice::Close()
 {
     if(!state_)return WORLD_AUDIO_INVALID_BINDING;
     auto& sound=state_->library;
+    state_->decoder.Stop();
     state_->StopOutput();
     for(const auto& voice:state_->voices)if(voice.sample.instance)sound.Voices().ReleaseSample(voice.sample);
     state_.reset();

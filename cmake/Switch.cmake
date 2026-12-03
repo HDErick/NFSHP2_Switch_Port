@@ -35,7 +35,7 @@ else()
     set(hp2_nacp_name "Need for Speed: Hot Pursuit 2")
 endif()
 nx_generate_nacp(OUTPUT NFSHP2.nacp NAME "${hp2_nacp_name}"
-    AUTHOR "HDErick" VERSION "1.0")
+    AUTHOR "HDErick" VERSION "1.1")
 find_program(HP2_ICON_PYTHON NAMES python3 python REQUIRED)
 set(HP2_PIPELINE_CACHE_SEED "${CMAKE_CURRENT_SOURCE_DIR}/VulkanPipelineCache.bin")
 set(HP2_PIPELINE_CACHE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pipeline_cache_seed.inc")

@@ -832,6 +832,9 @@ struct EcstasyDrawCommand {
     // source-alpha additive equation; only the frontend body map sets this.
     bool showcaseEnvironmentBlend{};
     bool cachedOpaqueScenery{};
+    // One command for consecutive opaque strips with identical state.
+    std::uint16_t sceneryRunCount{};
+    std::uint32_t sceneryRunFirst{};
     EcstasyCarShadow carShadow{};
     std::array<std::uint32_t,4> rasterState{};
     std::int32_t layer{};
@@ -923,6 +926,20 @@ struct OpaqueSceneryBatch {
     bool eligible{};
     std::vector<const EditorMarkerTexture*> bindings;
     std::vector<Strip> strips;
+    struct Run {std::uint32_t first{},count{};};
+    std::vector<Run> runs;
+    std::vector<const EditorMarkerSolidGeometry::Strip*> runStrips;
+    void Append(const Strip& strip) {
+        strips.push_back(strip);runStrips.push_back(strip.geometry);
+        if(!runs.empty()) {
+            auto& run=runs.back();
+            const auto& first=strips[run.first];
+            if(run.count<0xffffu && first.texture==strip.texture && first.flags==strip.flags &&
+                first.geometry->lightMaterialIndex==strip.geometry->lightMaterialIndex &&
+                first.geometry->autoK==strip.geometry->autoK) {++run.count;return;}
+        }
+        runs.push_back({static_cast<std::uint32_t>(strips.size()-1),1});
+    }
 };
 
 class EcstasyFrame final {
@@ -933,6 +950,7 @@ public:
     EcstasyFrame(const EcstasyFrame&)=delete;
     EcstasyFrame& operator=(const EcstasyFrame&)=delete;
     const std::vector<EcstasyDrawCommand>& Commands() const noexcept {return commands_;}
+    const std::vector<const EditorMarkerSolidGeometry::Strip*>& SceneryRunStrips() const noexcept {return sceneryRunStrips_;}
     Phase State() const noexcept {return phase_;}
     std::size_t CapturedInstanceCount() const noexcept {return liveInstances_;}
     std::size_t CapturedProjectionCount() const noexcept {return liveProjections_;}
@@ -1023,7 +1041,8 @@ public:
         const std::vector<std::array<float,16>>* boneMatrices=nullptr);
     // Static opaque scenery uses ordered bindings and GPU frustum clipping.
     bool RenderOpaqueSceneryBatch(OpaqueSceneryBatch& batch,const EditorMarkerModel& model,
-        const float localToWorld[16],const CarCinematicScreen& view,const SceneLightContext* lightContext);
+        const float localToWorld[16],const CarCinematicScreen& view,const SceneLightContext* lightContext=nullptr,
+        std::int32_t worldFrames=INT32_MIN);
     std::uint64_t ReusedOpaqueSceneryStrips() const noexcept {return reusedOpaqueSceneryStrips_;}
     void RenderStrip(const EditorMarkerModel& model,const EditorMarkerSolidGeometry::Strip& strip,
         const TextureInfo& texture,const EditorMarkerLightMaterial* material,
@@ -1069,6 +1088,15 @@ private:
     };
     void Release() noexcept;
     std::vector<EcstasyDrawCommand> commands_;
+    std::vector<const EditorMarkerSolidGeometry::Strip*> sceneryRunStrips_;
+    const EcstasyDrawInstance* plainInstance_{};
+    std::array<float,16> plainLocalToWorld_{},plainWorldToClip_{};
+    struct AttachKey {
+        const TextureInfo* texture{};
+        const EcstasyRenderTarget* sampled{};
+        const EcstasyRenderTarget* target{};
+    };
+    std::vector<AttachKey> attachKeyScratch_;
     // Deque growth preserves references. Value-only slots are reused after
     // every source command and preparation worker has released its borrow.
     std::deque<EcstasyDrawInstance> capturedInstances_;

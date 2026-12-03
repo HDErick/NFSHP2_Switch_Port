@@ -4,6 +4,9 @@
 int main() {
     using namespace hp2;
     configureNativeRenderSettings({});
+    // Main and mirror scenery reductions cannot bring the car's four-pixel
+    // rejection threshold closer. Both players keep at least the retail range.
+    for(int view : {1,2,3})assert(nativeVehicleVisibilityDistanceScale(view)==1.0f);
     // Never add a second 60 FPS pacer on top of Switch 1 FIFO. Keep the
     // software cap if VSync is off, and preserve all Switch 2 limits.
     assert(nx::SoftwarePresentationLimit(0,true)==0);
@@ -22,6 +25,7 @@ int main() {
     assert(nativeSceneQuality().reducedOpponents && nativeSceneQuality().vehicleLod==1.75f);
     assert(nativeSceneQuality().sceneryLod==1 && nativeSceneQuality().nearDetailEnter==35);
     assert(nativeRenderSettings().drawDistanceScale==1 && nativeRenderSettings().mirrorDistanceScale==.5f);
+    assert(nativeVehicleVisibilityDistanceScale(3)==1.0f);
     assert(!configureNativeFrameLimitQuality(0));
     assert(configureNativeFrameLimitQuality(60));
     assert(nativeSceneQuality().sceneryLod==3 && nativeSceneQuality().vehicleLod==2.5f);
@@ -34,6 +38,14 @@ int main() {
     assert(nativeSceneQuality().reducedOpponents && nativeSceneQuality().vehicleLod==1.75f);
     assert(nativeRenderSettings().drawDistanceScale==.3f && nativeRenderSettings().mirrorDistanceScale==.5f);
 #endif
+    const auto savedDistance=nativeRenderSettingsStorage;
+    nativeRenderSettingsStorage={0.3f,0.5f};
+    for(int view : {1,2,3})assert(nativeVehicleVisibilityDistanceScale(view)==1.0f);
+    assert(nativeViewDistanceScale(1)==0.3f && nativeViewDistanceScale(3)==0.5f);
+    nativeRenderSettingsStorage={2.0f,3.0f};
+    assert(nativeVehicleVisibilityDistanceScale(1)==2.0f && nativeVehicleVisibilityDistanceScale(3)==3.0f);
+    assert(nativeVehicleVisibilityDistanceScale(4)==1.0f);
+    nativeRenderSettingsStorage=savedDistance;
     assert(EcstasyAdvanceEnvironmentImages(false,false,false,0));
     assert(EcstasyAdvanceEnvironmentImages(true,true,true,0));
     assert(EcstasyAdvanceEnvironmentImages(true,true,false,3));

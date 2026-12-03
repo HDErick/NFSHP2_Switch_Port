@@ -180,6 +180,14 @@ private:
         std::size_t visited{};
     };
     std::vector<RenderDraw> drawScratch_;
+    std::vector<std::int32_t> rootClipScratch_;
+    std::vector<std::size_t> lightJobScratch_;
+    struct SectionGroupScratch {
+        SectionStorage* storage{};
+        std::vector<std::size_t> ordinals;
+        std::vector<std::uint8_t> nearState;
+    };
+    std::vector<SectionGroupScratch> sectionGroupScratch_;
 #ifdef __SWITCH__
     std::unordered_map<const EditorMarkerSolid*,OpaqueSceneryBatch> opaqueBatches_;
 #endif

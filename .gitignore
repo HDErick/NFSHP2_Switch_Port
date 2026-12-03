@@ -10,6 +10,8 @@
 /NFSHP2_error.txt
 /Saves/
 /pgo/
+/switch/
+/NFSHP2-Switch.zip
 *.nro
 *.elf
 *.gcda

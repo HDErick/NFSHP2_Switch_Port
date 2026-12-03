@@ -702,7 +702,8 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // outside this view. Classify that same root once before deciding whether
     // useful visible work warrants waking the pool; the tree walk reuses the
     // exact result. No PVS list, admission, LOD or near-state rule changes.
-    std::vector<std::int32_t> rootClips(sectionScratch_.size(),0);
+    auto& rootClips=rootClipScratch_;
+    rootClips.assign(sectionScratch_.size(),0);
     for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
         const auto number=sectionScratch_[ordinal];
         const auto& section=*native_.sections[number];
@@ -823,13 +824,11 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     } else {
         if(chunks.size()<sectionScratch_.size())chunks.resize(sectionScratch_.size());
         clear.chunksUsed=sectionScratch_.size();
-        struct SectionGroup {
-            SectionStorage* storage{};
-            std::vector<std::size_t> ordinals;
-            std::vector<std::uint8_t> nearState;
-        };
-        std::vector<SectionGroup> groups;
-        groups.reserve(sectionScratch_.size());
+        using SectionGroup=SectionGroupScratch;
+        auto& groups=sectionGroupScratch_;
+        if(groups.size()<sectionScratch_.size())groups.resize(sectionScratch_.size());
+        for(auto& group:groups) {group.storage=nullptr;group.ordinals.clear();group.nearState.clear();}
+        std::size_t groupCount=0;
         for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
             const auto number=sectionScratch_[ordinal];
             const auto& section=*native_.sections[number];
@@ -840,17 +839,17 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                 chunks[ordinal].visited=1;continue;
             }
             auto* storage=sectionStorageByNumber_[number];
-            auto group=std::find_if(groups.begin(),groups.end(),
+            auto group=std::find_if(groups.begin(),groups.begin()+groupCount,
                 [storage](const SectionGroup& item){return item.storage==storage;});
-            if(group==groups.end()) {
-                groups.push_back({storage,{},{}});group=std::prev(groups.end());
+            if(group==groups.begin()+groupCount) {
+                group=groups.begin()+groupCount++;group->storage=storage;
                 if(viewId==1)group->nearState=storage->nearDetailState;
             }
             // Repeated PVS sections stay in one job and see the same evolving
             // local hysteresis. Each occurrence keeps its source output slot.
             group->ordinals.push_back(ordinal);
         }
-        RunNativeSceneJobs(groups.size(),[&](std::size_t groupIndex) {
+        RunNativeSceneJobs(groupCount,[&](std::size_t groupIndex) {
             auto& group=groups[groupIndex];
             for(const auto ordinal:group.ordinals) {
                 auto& chunk=chunks[ordinal];
@@ -860,8 +859,10 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         },2);
         // Every reader drains before this ordered owner commit. Each real
         // section has one hysteresis writer even for repeated PVS entries.
-        if(viewId==1)for(auto& group:groups)
+        if(viewId==1)for(std::size_t index=0;index<groupCount;++index) {
+            auto& group=groups[index];
             std::copy(group.nearState.begin(),group.nearState.end(),group.storage->nearDetailState.begin());
+        }
         for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
             auto& chunk=chunks[ordinal];
             if(journalSample) {
@@ -924,7 +925,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // entries set eModel flag4; intersecting entries use strip-level culling.
     auto* resources=models_->resourceRegistry;
     std::optional<SceneLightContext> worldContext;
-    std::vector<std::size_t> lightJobs;
+    auto& lightJobs=lightJobScratch_;lightJobs.clear();
     if(resources && draws.size()>=128 && NativeSceneEffectiveHardwareConcurrency()>1) {
         for(std::size_t index=0;index<draws.size();++index) {
             const auto& draw=draws[index];
@@ -974,7 +975,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             solid->geometry->strips.size()<=nativeGpuSceneryClipMaximumStrips;
         if(solid && (draw.clip==2 || gpuClip)) {
             auto& batch=opaqueBatches_[draw.model->solid];
-            if(frame.RenderOpaqueSceneryBatch(batch,*draw.model,draw.matrix.data(),view,context))continue;
+            if(frame.RenderOpaqueSceneryBatch(batch,*draw.model,draw.matrix.data(),view,context,worldFrames))continue;
         }
 #endif
         frame.RenderModel(*draw.model,draw.matrix.data(),view,draw.clip==2 ? 4u:0u,1.0f,worldFrames,context);
