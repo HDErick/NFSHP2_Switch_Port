@@ -20,3 +20,5 @@ jobs:
       - run: node --test installer/tests/*.test.mjs
       - name: Check CPU rendering, collision helpers, async decoding and quality policies
         run: bash tools/tests/run-cpu-tests.sh
+      - name: Check native shader adaptation and variants
+        run: python3 tools/tests/native_shaders.py

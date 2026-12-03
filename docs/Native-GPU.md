@@ -65,9 +65,14 @@ Vehicle visibility keeps the
 corrected normal range, and scenery GPU clipping remains at 512 strips.
 
 Switch 1 embeds offline-compiled DKSH vertex/fragment programs. Switch 2 embeds
-their GLSL and compiles the two fixed programs with uam2rt during device startup,
-using the libounce thread-pointer adaptation from BO2. There is no per-draw
+their GLSL and compiles the fixed set with uam2rt during device startup,
+using the libounce thread-pointer adaptation from BO2. There are eleven programs:
+one vertex shader, nine common fragment variants, and a generic fragment fallback
+for other materials and effects. There is no per-draw
 pipeline compilation and no Vulkan pipeline-cache dependency.
+
+The [native optimization audit](Native-GPU-Optimization-Audit.md) records the
+four reference ports, the applied changes, and remaining experiments.
 
 ## Implementation and validation
 
@@ -78,6 +83,13 @@ Z tests, mirrors, environment-map targets/history, fog depth sampling,
 depth-of-field taps and scene-only RT/LT history boundaries. CPU frame reuse
 submits fresh GPU work from owned preparation. Sun depth samples publish after
 the GPU fence, without keeping borrowed gameplay objects alive.
+
+Draw state and identical consecutive constants are cached within each command
+list. Uploads use CPU-cached memory; every written range is explicitly flushed
+before submission. GPU readbacks and descriptors remain uncached. Auxiliary
+history uses image rotation when its target will render and aliases unchanged
+color when it will not; the display's scene/HUD history remains a separate path.
+Depth-readback allocations are reused only after their fence completes.
 
 Startup/shader failures use the existing error reporting. Native driver errors
 also append `NFSHP2_native_error.txt` beside the NRO; this is an error-only file,

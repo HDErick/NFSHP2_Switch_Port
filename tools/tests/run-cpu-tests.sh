@@ -5,6 +5,8 @@ compiler=${CXX:-g++}
 output=${HP2_TEST_OUTPUT:-build-nx/host-tests}
 mkdir -p "$output"
 common=(-std=c++17 -O2 -ffp-contract=off -pthread -I.)
+"$compiler" "${common[@]}" tools/tests/native_dk_policy.cpp -o "$output/native-dk-policy.exe"
+"$output/native-dk-policy.exe"
 "$compiler" "${common[@]}" tools/tests/async_worker.cpp -o "$output/async-worker.exe"
 "$output/async-worker.exe"
 "$compiler" "${common[@]}" -D__SWITCH__ tools/tests/async_worker.cpp -o "$output/async-worker-pthread.exe"

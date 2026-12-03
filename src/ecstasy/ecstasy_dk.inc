@@ -17,6 +17,8 @@ std::uint32_t dkAligned(std::size_t size,std::uint32_t alignment=DK_MEMBLOCK_ALI
 struct NativeDkMemory {
     DkMemBlock block{};
     std::uint32_t size{};
+    bool cpuCached{};
+    NativeDkDirtyRange dirty;
     NativeDkMemory()=default;
     NativeDkMemory(const NativeDkMemory&)=delete;
     NativeDkMemory& operator=(const NativeDkMemory&)=delete;
@@ -24,11 +26,23 @@ struct NativeDkMemory {
     void Allocate(DkDevice device,std::size_t bytes,std::uint32_t flags) {
         Require(!block,"Native GPU allocation is already live");
         size=dkAligned(std::max<std::size_t>(bytes,1));
+        cpuCached=(flags&DkMemBlockFlags_CpuCached)!=0;
         DkMemBlockMaker maker;dkMemBlockMakerDefaults(&maker,device,size);maker.flags=flags;
         block=dkMemBlockCreate(&maker);Require(block!=nullptr,"Native GPU memory allocation failed");
     }
     void* Cpu() const {return dkMemBlockGetCpuAddr(block);}
     DkGpuAddr Gpu() const {return dkMemBlockGetGpuAddr(block);}
+    void Written(std::size_t offset,std::size_t bytes) {
+        Require(offset<=size && bytes<=size-offset,"Native CPU write exceeds GPU allocation");
+        if(cpuCached)dirty.Include(static_cast<std::uint32_t>(offset),static_cast<std::uint32_t>(bytes));
+    }
+    void Publish() {
+        if(!dirty.Empty()) {
+            Require(dkMemBlockFlushCpuCache(block,dirty.first,dirty.last-dirty.first)==DkResult_Success,
+                "Cannot publish native cached GPU upload");
+            dirty.Clear();
+        }
+    }
 };
 struct NativeDkSurface {
     NativeDkMemory memory;
@@ -47,7 +61,7 @@ struct NativeDkTexture:VkDrawTexture {std::unique_ptr<NativeDkSurface> surface;s
 struct NativeDkTarget {
     std::uint32_t width{},height{};
     std::unique_ptr<NativeDkSurface> color,depth,previous,feedback;
-    bool initialized{},previousValid{},feedbackValid{};
+    bool initialized{},previousValid{},previousAliasesColor{},feedbackValid{};
 };
 struct NativeDkShader {
     NativeDkMemory code;
@@ -73,6 +87,18 @@ struct alignas(16) NativeDkDrawParameters {
 };
 static_assert(offsetof(NativeDkDrawParameters,texturing)==108 &&
     offsetof(NativeDkDrawParameters,showcase)==116 && sizeof(NativeDkDrawParameters)==128,"Native shader parameter ABI changed");
+struct NativeDkDrawState {
+    NativeDkValueCache<std::array<DkResHandle,3>> textures;
+    NativeDkValueCache<std::array<float,6>> viewport;
+    NativeDkValueCache<std::array<std::uint32_t,4>> scissor;
+    NativeDkValueCache<std::uint32_t> depth;
+    NativeDkValueCache<std::array<std::uint32_t,2>> blend;
+    NativeDkValueCache<float> blendConstant;
+    NativeDkValueCache<std::array<std::uint32_t,32>> parameters;
+    NativeDkValueCache<std::array<std::uint64_t,2>> vertexBuffer;
+    NativeDkValueCache<DkGpuAddr> indexBuffer;
+    int fragment{-1};
+};
 }
 using namespace nativeDk;
 
@@ -80,7 +106,7 @@ struct EcstasyVulkanDevice::Storage {
     EcstasyVulkanOptions options;
     EcstasyVulkanFrameStatistics statistics{};
     DkDevice device{};DkQueue queue{};DkCmdBuf commands{};DkSwapchain swapchain{};
-    DkFence fence{};bool pending{},preparedValid{},hasFrame{},descriptorsDirty{true};
+    DkFence fence{};bool pending{},preparedValid{},hasFrame{},descriptorsDirty{true},uploadsPending{};
     std::vector<std::unique_ptr<NativeDkMemory>> commandMemory,staging;
     std::size_t stagingPage{};
     std::uint32_t stagingOffset{};
@@ -90,6 +116,8 @@ struct EcstasyVulkanDevice::Storage {
     bool completedGpuTimeValid{};
     std::unique_ptr<NativeDkMemory> vertices,indices,glyphs,uniforms;
     NativeDkShader vertexShader,fragmentShader;
+    std::array<NativeDkShader,dkFragmentVariantCount> fragmentVariants;
+    NativeDkDrawState drawState;
     std::array<std::unique_ptr<NativeDkSurface>,3> swapImages;
     std::vector<std::uint32_t> freeImageSlots;
     std::uint32_t nextImageSlot{},nextSamplerSlot{};
@@ -128,6 +156,7 @@ struct EcstasyVulkanDevice::Storage {
         std::array<double,2> translation{};
     };
     std::vector<DepthReadback> depthReadbacks;
+    std::vector<std::unique_ptr<NativeDkMemory>> depthReadbackPool;
     std::array<std::vector<const VkDrawBatch*>,15> targetPackets;
 
     static void Fault(const char* context,const char* message) noexcept {
@@ -154,6 +183,7 @@ struct EcstasyVulkanDevice::Storage {
             maker.flags=DkDeviceFlags_DepthZeroToOne|DkDeviceFlags_OriginUpperLeft;
             device=dkDeviceCreate(&maker);Require(device!=nullptr,"Cannot create native GPU device");
             DkQueueMaker queueMaker;dkQueueMakerDefaults(&queueMaker,device);
+            queueMaker.flags=DkQueueFlags_Graphics|DkQueueFlags_MediumPrio|DkQueueFlags_EnableZcull;
             queue=dkQueueCreate(&queueMaker);Require(queue!=nullptr,"Cannot create native GPU queue");
             DkCmdBufMaker commandMaker;dkCmdBufMakerDefaults(&commandMaker,device);
             commandMaker.userData=this;commandMaker.cbAddMem=MoreCommands;
@@ -166,8 +196,8 @@ struct EcstasyVulkanDevice::Storage {
             constexpr std::uint32_t geometryBudget=64u<<20;
             residentGeometry.Configure(geometryBudget/VkResidentGeometryCache::SlotBytes);
             sceneryPackets.Configure(residentGeometry.Capacity());residentIndexCache.Configure((geometryBudget/4)/sizeof(std::uint32_t));
-            residentVertices.Allocate(device,geometryBudget,DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
-            residentIndices.Allocate(device,geometryBudget/4,DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+            residentVertices.Allocate(device,geometryBudget,DkMemBlockFlags_CpuCached|DkMemBlockFlags_GpuCached);
+            residentIndices.Allocate(device,geometryBudget/4,DkMemBlockFlags_CpuCached|DkMemBlockFlags_GpuCached);
             CreateSwapchain();
             platform::RecordSessionEvent("renderer.backend",
 #ifdef __SWITCH2__
@@ -181,7 +211,7 @@ struct EcstasyVulkanDevice::Storage {
     ~Storage() {Close();}
     void Close() noexcept {
         if(queue)dkQueueWaitIdle(queue);
-        depthReadbacks.clear();textures.clear();renderedTargets.clear();fogSnapshot.reset();focusBlur.reset();
+        depthReadbacks.clear();depthReadbackPool.clear();textures.clear();renderedTargets.clear();fogSnapshot.reset();focusBlur.reset();
         if(swapchain) {dkSwapchainDestroy(swapchain);swapchain=nullptr;}
         for(auto& image:swapImages)image.reset();
         if(commands) {dkCmdBufDestroy(commands);commands=nullptr;}
@@ -189,6 +219,9 @@ struct EcstasyVulkanDevice::Storage {
         // GPU allocations and shaders must die before their device.
         for(auto* memory:{&descriptors,&residentVertices,&residentIndices,&timestamps,&vertexShader.code,&fragmentShader.code})
             if(memory->block) {dkMemBlockDestroy(memory->block);memory->block=nullptr;}
+        for(auto& shader:fragmentVariants)if(shader.code.block) {
+            dkMemBlockDestroy(shader.code.block);shader.code.block=nullptr;
+        }
         if(queue) {dkQueueDestroy(queue);queue=nullptr;}
         if(device) {dkDeviceDestroy(device);device=nullptr;}
     }
@@ -209,9 +242,13 @@ struct EcstasyVulkanDevice::Storage {
             uam2rtFree(image);
         };
         compile(vertexShader,dkVertexGLSL,Uam2rtStage_Vertex);compile(fragmentShader,dkFragmentGLSL,Uam2rtStage_Fragment);
+        for(std::size_t i=0;i<fragmentVariants.size();++i)
+            compile(fragmentVariants[i],dkFragmentSources[i],Uam2rtStage_Fragment);
 #else
         vertexShader.Initialize(device,dkVertexProgram,sizeof(dkVertexProgram));
         fragmentShader.Initialize(device,dkFragmentProgram,sizeof(dkFragmentProgram));
+        for(std::size_t i=0;i<fragmentVariants.size();++i)
+            fragmentVariants[i].Initialize(device,dkFragmentSources[i].bytes,dkFragmentSources[i].size);
 #endif
     }
     std::uint32_t ImageSlot() {
@@ -278,7 +315,7 @@ struct EcstasyVulkanDevice::Storage {
         }
     }
     void Begin() {
-        Wait();dkCmdBufClear(commands);
+        Wait();dkCmdBufClear(commands);drawState={};uploadsPending=false;
         // Reuse mapped upload pages; retire an idle cold-load peak periodically.
         if(nextSubmission%120u==0 && staging.size()>stagingPage+1)staging.resize(stagingPage+1);
         stagingPage=0;stagingOffset=0;
@@ -292,13 +329,14 @@ struct EcstasyVulkanDevice::Storage {
         for(;;) {
             if(stagingPage==staging.size()) {
                 auto memory=std::make_unique<NativeDkMemory>();
-                memory->Allocate(device,std::max<std::uint32_t>(reserved,4u<<20),DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+                memory->Allocate(device,std::max<std::uint32_t>(reserved,4u<<20),DkMemBlockFlags_CpuCached|DkMemBlockFlags_GpuCached);
                 staging.push_back(std::move(memory));
             }
             auto& memory=*staging[stagingPage];
             if(reserved<=memory.size-stagingOffset) {
                 const auto offset=stagingOffset;stagingOffset+=reserved;
                 if(size)std::memcpy(static_cast<unsigned char*>(memory.Cpu())+offset,bytes,size);
+                memory.Written(offset,size);
                 return {&memory,offset};
             }
             ++stagingPage;stagingOffset=0;
@@ -306,9 +344,9 @@ struct EcstasyVulkanDevice::Storage {
     }
     void Buffer(std::unique_ptr<NativeDkMemory>& buffer,const void* data,std::size_t bytes) {
         if(!buffer || buffer->size<bytes) {
-            buffer=std::make_unique<NativeDkMemory>();buffer->Allocate(device,std::max<std::size_t>(bytes,256),DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+            buffer=std::make_unique<NativeDkMemory>();buffer->Allocate(device,std::max<std::size_t>(bytes,256),DkMemBlockFlags_CpuCached|DkMemBlockFlags_GpuCached);
         }
-        if(bytes && data)std::memcpy(buffer->Cpu(),data,bytes);
+        if(bytes && data) {std::memcpy(buffer->Cpu(),data,bytes);buffer->Written(0,bytes);}
     }
     NativeDkTarget& Target(std::int32_t id,std::uint32_t width,std::uint32_t height) {
         auto& target=renderedTargets[id];
@@ -316,7 +354,7 @@ struct EcstasyVulkanDevice::Storage {
             Release(target.color);Release(target.depth);Release(target.previous);Release(target.feedback);
             target.width=width;target.height=height;target.color=Surface(width,height);
             target.depth=Surface(width,height,DkImageFormat_ZF32);target.previous=Surface(width,height);target.feedback=Surface(width,height);
-            target.initialized=target.previousValid=target.feedbackValid=false;
+            target.initialized=target.previousValid=target.previousAliasesColor=target.feedbackValid=false;
         }
         return target;
     }
@@ -348,7 +386,7 @@ struct EcstasyVulkanDevice::Storage {
             const auto upload=Stage(rgba.data(),rgba.size());auto view=target.surface->View(level);
             // Zero strides select tightly packed bytes (explicit strides are bytes, not texels).
             const DkCopyBuf source{upload.Gpu(),0,0};const DkImageRect region{0,0,0,width,height,1};
-            dkCmdBufCopyBufferToImage(commands,&source,&view,&region,0);
+            dkCmdBufCopyBufferToImage(commands,&source,&view,&region,0);uploadsPending=true;
             ++statistics.textureUploads;statistics.textureUploadBytes+=rgba.size();
         }
         target.source=&texture;target.repeatedPadding=repeatedPadding;target.scenery={};
@@ -392,6 +430,12 @@ struct EcstasyVulkanDevice::Storage {
     void RenderTarget(std::int32_t,std::array<unsigned char,15>&,bool);
     void Copy(NativeDkSurface&,NativeDkSurface&);
     void RecordDepth(const EcstasyFrame&);
+    void PlanHistory();
+    void PublishUploads() {
+        for(auto* buffer:{vertices.get(),indices.get(),glyphs.get(),uniforms.get(),&residentVertices,&residentIndices})
+            if(buffer)buffer->Publish();
+        for(auto& page:staging)page->Publish();
+    }
     void PublishDepth();
     bool Render(EcstasyFrame*);
     bool CanRenderPrepared() const noexcept {return preparedValid && !preparedFrame.historyReaders.display && depthReadbacks.empty();}
@@ -432,7 +476,7 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
         auto& source=renderedTargets.at(batch.sampledTarget);
         if(batch.sampledPreviousFrame) {
             if(!source.previousValid || (batch.sampledTarget==0 && !useDisplayHistory))return;
-            image=source.previous.get();
+            image=source.previousAliasesColor ? source.color.get():source.previous.get();
         } else image=source.color.get();
     } else {
         const auto& texture=textures.at(batch.texture);image=texture.surface.get();samplers=texture.samplers;
@@ -440,61 +484,80 @@ void EcstasyVulkanDevice::Storage::Draw(const VkDrawBatch& batch)
     if(batch.textureFunction==10)feedback=renderedTargets.at(batch.target).feedback.get();
     Require(image!=nullptr,"Native draw has no sampled image");
     if(descriptorsDirty) {
-        dkCmdBufBarrier(commands,DkBarrier_Fragments,DkInvalidateFlags_Descriptors|DkInvalidateFlags_Image);
+        dkCmdBufBarrier(commands,DkBarrier_None,DkInvalidateFlags_Descriptors);
         descriptorsDirty=false;
     }
     const bool ordinary=batch.sampledTarget<0 && batch.textureFunction!=5 && batch.textureFunction!=6 &&
         batch.textureFunction!=8 && batch.textureFunction!=9;
-    const DkResHandle handles[3]={dkMakeTextureHandle(image->slot,samplers[0]),
+    const std::array<DkResHandle,3> handles{{dkMakeTextureHandle(image->slot,samplers[0]),
         dkMakeTextureHandle(image->slot,samplers[1]),
-        dkMakeTextureHandle(feedback ? feedback->slot:image->slot,ordinary && !feedback ? samplers[2]:targetSampler)};
-    dkCmdBufBindTextures(commands,DkStage_Fragment,0,handles,3);
+        dkMakeTextureHandle(feedback ? feedback->slot:image->slot,ordinary && !feedback ? samplers[2]:targetSampler)}};
+    if(drawState.textures.Changed(handles))dkCmdBufBindTextures(commands,DkStage_Fragment,0,handles.data(),3);
+    const int fragment=NativeDkFragmentVariant(batch.textureFunction,batch.alphaTest,batch.untextured,batch.showcaseEnvironmentBlend);
+    if(drawState.fragment!=fragment) {
+        const DkShader* shader=fragment<0 ? &fragmentShader.shader:&fragmentVariants[static_cast<std::size_t>(fragment)].shader;
+        dkCmdBufBindShaders(commands,DkStageFlag_Fragment,&shader,1);drawState.fragment=fragment;
+    }
     const DkViewport viewport{batch.viewport.x,batch.viewport.y,batch.viewport.width,batch.viewport.height,batch.viewport.minDepth,batch.viewport.maxDepth};
     const DkScissor scissor{static_cast<std::uint32_t>(batch.scissor.offset.x),static_cast<std::uint32_t>(batch.scissor.offset.y),batch.scissor.extent.width,batch.scissor.extent.height};
-    dkCmdBufSetViewports(commands,0,&viewport,1);dkCmdBufSetScissors(commands,0,&scissor,1);
-    DkDepthStencilState depth;dkDepthStencilStateDefaults(&depth);
-    depth.depthTestEnable=batch.depth;depth.depthWriteEnable=batch.depthWrite;depth.depthCompareOp=DkCompareOp_Lequal;
-    dkCmdBufBindDepthStencilState(commands,&depth);
-    DkBlendState blend;dkBlendStateDefaults(&blend);
-    const int a=batch.blend&255u,b=(batch.blend>>8)&255u,c=(batch.blend>>16)&255u,d=batch.blend>>24;
-    Require(a<=2 && b<=2 && c<=2 && d<=2,"Native ALPHA selector outside its defined domain");
-    const auto factor=c==0 ? DkBlendFactor_SrcAlpha:c==1 ? DkBlendFactor_DstAlpha:DkBlendFactor_ConstAlpha;
-    const auto inverse=c==0 ? DkBlendFactor_InvSrcAlpha:c==1 ? DkBlendFactor_InvDstAlpha:DkBlendFactor_InvConstAlpha;
-    const auto coefficient=[&](int lane,bool& negative) {
-        const int variable=(a==lane)-(b==lane),constant=(d==lane);negative=variable<0 && !constant;
-        if(!variable)return constant ? DkBlendFactor_One:DkBlendFactor_Zero;
-        if(variable==1 && !constant)return factor;
-        if(variable==-1)return constant ? inverse:factor;
-        throw std::runtime_error("Native ALPHA equation needs destination feedback");
-    };
-    bool sourceNegative{},destinationNegative{};
-    blend.srcColorBlendFactor=coefficient(0,sourceNegative);blend.dstColorBlendFactor=coefficient(1,destinationNegative);
-    blend.colorBlendOp=sourceNegative ? DkBlendOp_RevSub:destinationNegative ? DkBlendOp_Sub:DkBlendOp_Add;
-    blend.srcAlphaBlendFactor=DkBlendFactor_One;blend.dstAlphaBlendFactor=DkBlendFactor_Zero;
-    if(batch.showcaseEnvironmentBlend) {
-        blend.srcColorBlendFactor=DkBlendFactor_One;blend.dstColorBlendFactor=DkBlendFactor_One;blend.colorBlendOp=DkBlendOp_Add;
+    if(drawState.viewport.Changed({{viewport.x,viewport.y,viewport.width,viewport.height,viewport.near,viewport.far}}))
+        dkCmdBufSetViewports(commands,0,&viewport,1);
+    if(drawState.scissor.Changed({{scissor.x,scissor.y,scissor.width,scissor.height}}))
+        dkCmdBufSetScissors(commands,0,&scissor,1);
+    if(drawState.depth.Changed((batch.depth ? 1u:0u)|(batch.depthWrite ? 2u:0u))) {
+        DkDepthStencilState depth;dkDepthStencilStateDefaults(&depth);
+        depth.depthTestEnable=batch.depth;depth.depthWriteEnable=batch.depthWrite;depth.depthCompareOp=DkCompareOp_Lequal;
+        dkCmdBufBindDepthStencilState(commands,&depth);
     }
-    DkColorState color;dkColorStateDefaults(&color);
-    dkColorStateSetBlendEnable(&color,0,blend.srcColorBlendFactor!=DkBlendFactor_One ||
-        blend.dstColorBlendFactor!=DkBlendFactor_Zero || blend.colorBlendOp!=DkBlendOp_Add);
-    dkCmdBufBindColorState(commands,&color);dkCmdBufBindBlendState(commands,0,&blend);
-    dkCmdBufSetBlendConst(commands,batch.blendConstant,batch.blendConstant,batch.blendConstant,batch.blendConstant);
-    NativeDkDrawParameters parameters;
+    if(drawState.blend.Changed({{batch.blend,batch.showcaseEnvironmentBlend ? 1u:0u}})) {
+        DkBlendState blend;dkBlendStateDefaults(&blend);
+        const int a=batch.blend&255u,b=(batch.blend>>8)&255u,c=(batch.blend>>16)&255u,d=batch.blend>>24;
+        Require(a<=2 && b<=2 && c<=2 && d<=2,"Native ALPHA selector outside its defined domain");
+        const auto factor=c==0 ? DkBlendFactor_SrcAlpha:c==1 ? DkBlendFactor_DstAlpha:DkBlendFactor_ConstAlpha;
+        const auto inverse=c==0 ? DkBlendFactor_InvSrcAlpha:c==1 ? DkBlendFactor_InvDstAlpha:DkBlendFactor_InvConstAlpha;
+        const auto coefficient=[&](int lane,bool& negative) {
+            const int variable=(a==lane)-(b==lane),constant=(d==lane);negative=variable<0 && !constant;
+            if(!variable)return constant ? DkBlendFactor_One:DkBlendFactor_Zero;
+            if(variable==1 && !constant)return factor;
+            if(variable==-1)return constant ? inverse:factor;
+            throw std::runtime_error("Native ALPHA equation needs destination feedback");
+        };
+        bool sourceNegative{},destinationNegative{};
+        blend.srcColorBlendFactor=coefficient(0,sourceNegative);blend.dstColorBlendFactor=coefficient(1,destinationNegative);
+        blend.colorBlendOp=sourceNegative ? DkBlendOp_RevSub:destinationNegative ? DkBlendOp_Sub:DkBlendOp_Add;
+        blend.srcAlphaBlendFactor=DkBlendFactor_One;blend.dstAlphaBlendFactor=DkBlendFactor_Zero;
+        if(batch.showcaseEnvironmentBlend) {
+            blend.srcColorBlendFactor=DkBlendFactor_One;blend.dstColorBlendFactor=DkBlendFactor_One;blend.colorBlendOp=DkBlendOp_Add;
+        }
+        DkColorState color;dkColorStateDefaults(&color);
+        dkColorStateSetBlendEnable(&color,0,blend.srcColorBlendFactor!=DkBlendFactor_One ||
+            blend.dstColorBlendFactor!=DkBlendFactor_Zero || blend.colorBlendOp!=DkBlendOp_Add);
+        dkCmdBufBindColorState(commands,&color);dkCmdBufBindBlendState(commands,0,&blend);
+    }
+    if(drawState.blendConstant.Changed(batch.blendConstant))
+        dkCmdBufSetBlendConst(commands,batch.blendConstant,batch.blendConstant,batch.blendConstant,batch.blendConstant);
+    NativeDkDrawParameters parameters{};
     parameters.draw.function=batch.textureFunction;parameters.draw.test=batch.alphaTest;
     parameters.draw.scale=batch.lodScale;parameters.draw.minification=batch.minification;
     parameters.draw.localToClip=batch.nativeLocalToClip;parameters.draw.clipMapping=batch.nativeClipMapping;
     parameters.draw.nativePositionMode=batch.nativeGpuPosition ? 1:0;
     parameters.draw.textureQScale=batch.nativeTextureQScale;parameters.draw.shadingIndex=batch.nativeShadingIndex;
     parameters.texturing=batch.untextured ? 0:1;parameters.clamp=batch.clampTopLeft;parameters.showcase=batch.showcaseEnvironmentBlend;
-    Require(uniformAt+256u<=uniforms->size,"Native uniform ring exhausted");
-    std::memcpy(static_cast<unsigned char*>(uniforms->Cpu())+uniformAt,&parameters,sizeof(parameters));
-    const auto address=uniforms->Gpu()+uniformAt;uniformAt+=256;
-    dkCmdBufBindUniformBuffer(commands,DkStage_Vertex,0,address,256);dkCmdBufBindUniformBuffer(commands,DkStage_Fragment,0,address,256);
+    std::array<std::uint32_t,32> parameterKey;std::memcpy(parameterKey.data(),&parameters,sizeof(parameters));
+    if(drawState.parameters.Changed(parameterKey)) {
+        Require(uniformAt+256u<=uniforms->size,"Native uniform ring exhausted");
+        std::memcpy(static_cast<unsigned char*>(uniforms->Cpu())+uniformAt,&parameters,sizeof(parameters));
+        uniforms->Written(uniformAt,sizeof(parameters));
+        const auto address=uniforms->Gpu()+uniformAt;uniformAt+=256;
+        dkCmdBufBindUniformBuffer(commands,DkStage_Vertex,0,address,256);dkCmdBufBindUniformBuffer(commands,DkStage_Fragment,0,address,256);
+    }
     const auto& vertexBuffer=batch.residentGeometry ? residentVertices:*vertices;
-    const DkBufExtents extent{vertexBuffer.Gpu(),vertexBuffer.size};dkCmdBufBindVtxBuffers(commands,0,&extent,1);
+    const DkBufExtents extent{vertexBuffer.Gpu(),vertexBuffer.size};
+    if(drawState.vertexBuffer.Changed({{extent.addr,extent.size}}))dkCmdBufBindVtxBuffers(commands,0,&extent,1);
     const auto primitive=batch.wireframe ? DkPrimitive_Lines:DkPrimitive_Triangles;
     if(batch.indexed) {
-        dkCmdBufBindIdxBuffer(commands,DkIdxFormat_Uint32,batch.residentIndices ? residentIndices.Gpu():indices->Gpu());
+        const auto address=batch.residentIndices ? residentIndices.Gpu():indices->Gpu();
+        if(drawState.indexBuffer.Changed(address))dkCmdBufBindIdxBuffer(commands,DkIdxFormat_Uint32,address);
         dkCmdBufDrawIndexed(commands,primitive,batch.count,1,batch.first,0,0);
     } else dkCmdBufDraw(commands,primitive,batch.count,1,batch.first,0);
 }
@@ -514,7 +577,7 @@ void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsig
     };
     bind();
     // Full attachment clears must not inherit a previous view's scissor.
-    const DkScissor full{0,0,target.width,target.height};dkCmdBufSetScissors(commands,0,&full,1);
+    const DkScissor full{0,0,target.width,target.height};dkCmdBufSetScissors(commands,0,&full,1);drawState.scissor.valid=false;
     const float clear[4]={0,0,0,1};dkCmdBufClearColor(commands,0,DkColorMask_RGBA,clear);
     dkCmdBufClearDepthStencil(commands,true,1.0f,0,0);
     bool copiedDepth=false;std::uint32_t feedbackGroup=0;
@@ -543,7 +606,7 @@ void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsig
             }
             const auto output=focusBlur->View();const DkImageView* outputs[]={&output};
             const DkScissor blurScissor{0,0,blurWidth,blurHeight};
-            dkCmdBufBindRenderTargets(commands,outputs,1,nullptr);dkCmdBufSetScissors(commands,0,&blurScissor,1);
+            dkCmdBufBindRenderTargets(commands,outputs,1,nullptr);dkCmdBufSetScissors(commands,0,&blurScissor,1);drawState.scissor.valid=false;
             dkCmdBufClearColor(commands,0,DkColorMask_RGBA,clear);
             // TFX7 samples the unblurred scene; TFX8 composites the tap image.
             auto saved=std::move(focusBlur);focusBlur=std::move(target.feedback);
@@ -560,6 +623,37 @@ void EcstasyVulkanDevice::Storage::RenderTarget(std::int32_t id,std::array<unsig
     }
     target.initialized=true;visited[id]=2;
     dkCmdBufBarrier(commands,DkBarrier_Fragments,DkInvalidateFlags_Image);
+}
+
+void EcstasyVulkanDevice::Storage::PlanHistory()
+{
+    // Rotate only targets the dependency walk will actually clear/render.
+    // A read-only target can sample its unchanged color directly. Neither
+    // operation copies pixels; scene/HUD history on display 0 stays separate.
+    std::array<bool,15> scheduled{},readPrevious{};
+    const auto visit=[&](auto&& self,std::int32_t id)->void {
+        if(scheduled.at(id))return;
+        scheduled[id]=true;
+        for(const auto* batch:targetPackets[id]) {
+            if(batch->sampledTarget<0)continue;
+            if(batch->sampledPreviousFrame)readPrevious.at(batch->sampledTarget)=true;
+            else self(self,batch->sampledTarget);
+        }
+    };
+    visit(visit,0);
+    for(auto& item:renderedTargets) {
+        auto& target=item.second;
+        if(item.first==0) {
+            if(target.initialized && preparedFrame.historyReaders.display && !sceneHistoryBoundary) {
+                Copy(*target.color,*target.previous);target.previousValid=true;
+            }
+            continue;
+        }
+        const auto action=NativeDkAuxiliaryHistory(target.initialized,readPrevious.at(item.first),scheduled.at(item.first));
+        target.previousValid=action!=NativeDkHistoryAction::Unused;
+        target.previousAliasesColor=action==NativeDkHistoryAction::Alias;
+        if(action==NativeDkHistoryAction::Rotate)std::swap(target.color,target.previous);
+    }
 }
 
 void EcstasyVulkanDevice::Storage::RecordDepth(const EcstasyFrame& frame)
@@ -579,8 +673,14 @@ void EcstasyVulkanDevice::Storage::RecordDepth(const EcstasyFrame& frame)
         const auto bottom=std::clamp(static_cast<int>(std::floor(y(request.height-1)))+1,copy.top,static_cast<int>(source.height));
         copy.width=right-copy.left;copy.height=bottom-copy.top;
         if(copy.width && copy.height) {
-            copy.buffer=std::make_unique<NativeDkMemory>();
-            copy.buffer->Allocate(device,copy.width*copy.height*sizeof(float),DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+            const auto bytes=copy.width*copy.height*sizeof(float);
+            const auto reusable=std::find_if(depthReadbackPool.begin(),depthReadbackPool.end(),
+                [bytes](const auto& buffer) {return buffer->size>=bytes;});
+            if(reusable!=depthReadbackPool.end()) {copy.buffer=std::move(*reusable);depthReadbackPool.erase(reusable);}
+            else {
+                copy.buffer=std::make_unique<NativeDkMemory>();
+                copy.buffer->Allocate(device,bytes,DkMemBlockFlags_CpuUncached|DkMemBlockFlags_GpuCached);
+            }
             const DkCopyBuf destination{copy.buffer->Gpu(),0,0};
             const DkImageRect region{static_cast<unsigned>(copy.left),static_cast<unsigned>(copy.top),0,copy.width,copy.height,1};
             const auto view=source.View();dkCmdBufCopyImageToBuffer(commands,&view,&region,&destination,0);
@@ -590,7 +690,7 @@ void EcstasyVulkanDevice::Storage::RecordDepth(const EcstasyFrame& frame)
 }
 void EcstasyVulkanDevice::Storage::PublishDepth()
 {
-    for(const auto& copy:depthReadbacks) {
+    for(auto& copy:depthReadbacks) {
         const auto& request=copy.request;
         const auto* source=copy.buffer ? static_cast<const float*>(copy.buffer->Cpu()):nullptr;
         for(int y=0;y<request.height;++y)for(int x=0;x<request.width;++x) {
@@ -604,6 +704,7 @@ void EcstasyVulkanDevice::Storage::PublishDepth()
             }
             request.destination->values[static_cast<std::size_t>(y)*request.width+x]=value;
         }
+        if(copy.buffer)depthReadbackPool.push_back(std::move(copy.buffer));
     }
     depthReadbacks.clear();
 }
@@ -623,11 +724,6 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
         Target(0,options.width,options.height);
         for(const auto& draw:frame->Commands())for(const auto* target:{draw.target,draw.sampledTarget})if(target && target->id>=7)
             Target(target->id,static_cast<std::uint32_t>(target->width),static_cast<std::uint32_t>(target->height));
-        // Snapshot the last completed reflection image even on render-only ticks.
-        for(auto& item:renderedTargets)if(item.second.initialized &&
-            (item.first>=7 || (preparedFrame.historyReaders.display && !sceneHistoryBoundary))) {
-            Copy(*item.second.color,*item.second.previous);item.second.previousValid=true;
-        }
         gatheredVertices.clear();gatheredIndices.clear();gatheredBatches.clear();gatheredGlyphBounds.clear();
         RetireTextures(*frame);
         const auto started=std::chrono::steady_clock::now();
@@ -640,13 +736,17 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
             auto& entry=residentGeometry.Entry(slot);
             if(!entry.uploaded) {
                 std::memcpy(static_cast<unsigned char*>(residentVertices.Cpu())+slot*VkResidentGeometryCache::SlotBytes,entry.shadow.data(),entry.count*sizeof(VkVertex));
+                residentVertices.Written(slot*VkResidentGeometryCache::SlotBytes,entry.count*sizeof(VkVertex));
                 entry.uploaded=true;
             }
         }
         for(auto* entry:residentIndexCache.Active())if(!entry->uploaded) {
-            std::memcpy(static_cast<unsigned char*>(residentIndices.Cpu())+entry->first*sizeof(std::uint32_t),entry->shadow.data(),entry->shadow.size()*sizeof(std::uint32_t));entry->uploaded=true;
+            std::memcpy(static_cast<unsigned char*>(residentIndices.Cpu())+entry->first*sizeof(std::uint32_t),entry->shadow.data(),entry->shadow.size()*sizeof(std::uint32_t));
+            residentIndices.Written(entry->first*sizeof(std::uint32_t),entry->shadow.size()*sizeof(std::uint32_t));entry->uploaded=true;
         }
-        preparedValid=true;
+        for(auto& packets:targetPackets)packets.clear();
+        for(const auto& batch:gatheredBatches)targetPackets.at(static_cast<std::size_t>(batch.target)).push_back(&batch);
+        PlanHistory();preparedValid=true;
     }
     statistics.fenceWaitMilliseconds=std::chrono::duration<double,std::milli>(waited-started).count();
     statistics.gpuMilliseconds=completedGpuMilliseconds;statistics.gpuTimeAvailable=completedGpuTimeValid;
@@ -655,7 +755,11 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     statistics.commandRecordingThreads=1;statistics.drawBatches=gatheredBatches.size();
     const auto recording=std::chrono::steady_clock::now();
     Buffer(uniforms,nullptr,(gatheredBatches.size()*8u+16u)*256u);uniformAt=0;
-    dkCmdBufBarrier(commands,DkBarrier_Full,DkInvalidateFlags_Image|DkInvalidateFlags_Shader|DkInvalidateFlags_Descriptors);
+    // A CPU fence already retired the preceding frame. Only new copy-engine
+    // uploads need a GPU-wide wait; CPU writes still invalidate data caches.
+    dkCmdBufBarrier(commands,uploadsPending ? DkBarrier_Full:DkBarrier_None,
+        DkInvalidateFlags_Image|DkInvalidateFlags_Shader|(descriptorsDirty ? static_cast<std::uint32_t>(DkInvalidateFlags_Descriptors):0u));
+    descriptorsDirty=false;
     const DkShader* shaders[]={&vertexShader.shader,&fragmentShader.shader};
     dkCmdBufBindShaders(commands,DkStageFlag_Vertex|DkStageFlag_Fragment,shaders,2);
     const DkBufExtents shading{glyphs->Gpu(),glyphs->size};
@@ -668,14 +772,12 @@ bool EcstasyVulkanDevice::Storage::Render(EcstasyFrame* frame)
     dkCmdBufBindVtxAttribState(commands,attributes,6);
     DkRasterizerState raster;dkRasterizerStateDefaults(&raster);raster.cullMode=DkFace_None;dkCmdBufBindRasterizerState(commands,&raster);
     DkColorWriteState writes;dkColorWriteStateDefaults(&writes);dkCmdBufBindColorWriteState(commands,&writes);
-    for(auto& packets:targetPackets)packets.clear();
-    for(const auto& batch:gatheredBatches)targetPackets.at(static_cast<std::size_t>(batch.target)).push_back(&batch);
     dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu());
     std::array<unsigned char,15> visited{};RenderTarget(0,visited,frame!=nullptr);
     if(frame)RecordDepth(*frame);
     dkCmdBufReportCounter(commands,DkCounter_Timestamp,timestamps.Gpu()+32);
     // Submit scene work before waiting for a free presentation image.
-    auto list=dkCmdBufFinishList(commands);__sync_synchronize();dkQueueSubmitCommands(queue,list);dkQueueFlush(queue);
+    auto list=dkCmdBufFinishList(commands);PublishUploads();__sync_synchronize();dkQueueSubmitCommands(queue,list);dkQueueFlush(queue);
     const auto imageIndex=dkQueueAcquireImage(queue,swapchain);
     Require(imageIndex>=0,"Native swapchain acquire failed");
     auto& source=*renderedTargets.at(0).color;auto& destination=*swapImages.at(static_cast<std::size_t>(imageIndex));
