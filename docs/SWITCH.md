@@ -1,7 +1,8 @@
 # Nintendo Switch build
 
-This bring-up target runs the native engine through libnx and the existing
-Vulkan renderer. It is cross-built for the original Nintendo Switch.
+The version 2.0 Switch 1 release runs the native engine through libnx and
+Deko3D, with gameplay-trained PGO optimization. Source builds use the native
+build script in the README; the older Vulkan renderer remains optional.
 The libnx audout backend mixes music, effects, speech, and movie audio to
 stereo PCM. Switch reverb is pending. Audio, racing, controller vibration,
 and saves are supported; changes still need testing on hardware.

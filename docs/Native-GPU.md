@@ -1,4 +1,4 @@
-# Native Deko3D and Drako3D test builds
+# Native Deko3D and Drako3D renderers
 
 The native backend submits GPU commands through Deko3D on Switch 1 and its
 API-compatible Drako3D implementation on Switch 2. It shares CPU Gather,
@@ -7,9 +7,11 @@ with the Vulkan backend. The native build links no Vulkan loader or NVK driver.
 Some shared CPU packet types retain their existing `Vk` names; the Khronos
 headers describing those POD records do not introduce a runtime driver.
 
-The existing Vulkan builds remain available. These native builds need console
-validation before becoming the default. Compilation and static verification
-cannot establish visual parity or a performance gain on the actual GPUs.
+Version 2.0 release builds use Deko3D on Switch 1 and Drako3D on Switch 2.
+The downloadable Switch 1 NRO is PGO optimized; the source build scripts default
+to PGO off unless compatible local profiles are supplied. The legacy Vulkan
+backend remains optional. The investigation/comparison options below are for
+developers and are disabled in ordinary releases.
 
 ## Build
 
