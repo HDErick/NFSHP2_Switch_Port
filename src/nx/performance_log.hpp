@@ -69,7 +69,7 @@ public:
             for(std::size_t i=0;i<sum_.gpuTargetMs.size();++i)sum_.gpuTargetMs[i]+=d.gpuTargetMs[i];
             const auto category=[&](NativeRenderCategory value) {return d.gpuCategoryMs[static_cast<std::size_t>(value)];};
             log_<<"native.gpu_sample frame="<<d.completedDetailFrame<<" observed_at_frame="<<s.submittedFrame<<" scene_ms="<<d.gpuDetailSceneMs
-                <<" truncated="<<d.gpuDetailTruncated<<" main_ms="<<d.gpuTargetMs[0]<<" mirror_ms="<<d.gpuTargetMs[7]<<" remap_ms="<<d.gpuTargetMs[14]
+                <<" truncated="<<d.gpuDetailTruncated<<" target_times_complete="<<d.gpuTargetTimesComplete<<" main_ms="<<d.gpuTargetMs[0]<<" mirror_ms="<<d.gpuTargetMs[7]<<" remap_ms="<<d.gpuTargetMs[14]
                 <<" shadows_ms="<<category(NativeRenderCategory::SunShadows)+category(NativeRenderCategory::RoadShadows)
                 <<" reflections_ms="<<category(NativeRenderCategory::Reflections)+category(NativeRenderCategory::Specular)
                 <<" post_ms="<<category(NativeRenderCategory::Fog)+category(NativeRenderCategory::FocusMask)+category(NativeRenderCategory::FocusBlur)+category(NativeRenderCategory::Filters)
@@ -90,7 +90,7 @@ public:
         HP2_ADD_NATIVE(cpuGeometryUploadMs);HP2_ADD_NATIVE(cpuTextureMs);HP2_ADD_NATIVE(cpuHistoryMs);HP2_ADD_NATIVE(cpuFlushMs);
         HP2_ADD_NATIVE(cpuReadbackMs);HP2_ADD_NATIVE(cpuQueueMs);HP2_ADD_NATIVE(cpuPlanMs);HP2_ADD_NATIVE(cpuTargetsMs);HP2_ADD_NATIVE(cpuTraceMs);
         HP2_ADD_NATIVE(copies);HP2_ADD_NATIVE(copyBytes);HP2_ADD_NATIVE(uploadBytes);HP2_ADD_NATIVE(flushBytes);HP2_ADD_NATIVE(flushCalls);
-        HP2_ADD_NATIVE(allocations);HP2_ADD_NATIVE(allocationBytes);HP2_ADD_NATIVE(indexedDraws);HP2_ADD_NATIVE(residentDraws);
+        HP2_ADD_NATIVE(allocations);HP2_ADD_NATIVE(allocationBytes);HP2_ADD_NATIVE(indexedDraws);HP2_ADD_NATIVE(instancedDraws);HP2_ADD_NATIVE(sceneryInstances);HP2_ADD_NATIVE(residentDraws);
         HP2_ADD_NATIVE(readbackRequests);HP2_ADD_NATIVE(readbackBytes);HP2_ADD_NATIVE(gpuPresentationMs);
 #undef HP2_ADD_NATIVE
         if(now-start_>=std::chrono::seconds(5)) {Flush();Reset(now);}
@@ -121,6 +121,7 @@ public:
         for(std::size_t i=0;i<sum_.targetDraws.size();++i)if(sum_.targetDraws[i] || sum_.gpuTargetMs[i])
             log_<<"native.target id="<<i<<" draws="<<sum_.targetDraws[i]/n<<" gpu_ms="<<sum_.gpuTargetMs[i]/g<<'\n';
         log_<<"native.resources draws_peak="<<peakDraws_<<" indexed_draws="<<sum_.indexedDraws/n<<" resident_draws="<<sum_.residentDraws/n
+            <<" instanced_draws="<<sum_.instancedDraws/n<<" scenery_instances="<<sum_.sceneryInstances/n
             <<" cpu_upload_bytes="<<sum_.uploadBytes/n<<" cache_flush_span_bytes="<<sum_.flushBytes/n<<" flush_calls="<<sum_.flushCalls/n
             <<" copies="<<sum_.copies/n<<" copy_bytes="<<sum_.copyBytes/n<<" allocations="<<sum_.allocations/n<<" allocation_bytes="<<sum_.allocationBytes/n
             <<" readback_requests="<<sum_.readbackRequests/n<<" readback_bytes="<<sum_.readbackBytes/n

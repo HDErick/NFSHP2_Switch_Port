@@ -1,6 +1,11 @@
 option(HP2_SWITCH_LTO "Enable link-time optimization for the Nintendo Switch build" OFF)
 set(HP2_SWITCH_PGO "off" CACHE STRING "Switch GCC PGO mode: off, generate, or use")
 set_property(CACHE HP2_SWITCH_PGO PROPERTY STRINGS off generate use)
+set(HP2_SWITCH_PGO_TRAINING_TAG "" CACHE STRING "Optional safe subdirectory for a fresh PGO training collection")
+if(NOT HP2_SWITCH_PGO_TRAINING_TAG STREQUAL "" AND
+    NOT HP2_SWITCH_PGO_TRAINING_TAG MATCHES "^[A-Za-z0-9_-]+$")
+    message(FATAL_ERROR "HP2_SWITCH_PGO_TRAINING_TAG must contain only letters, digits, underscores and hyphens")
+endif()
 set(HP2_SWITCH_LTO_JOBS "6" CACHE STRING "Parallel GCC link-time optimization jobs")
 
 if(NOT HP2_SWITCH_PGO MATCHES "^(off|generate|use)$")
@@ -47,6 +52,8 @@ if(NOT HP2_SWITCH_PGO STREQUAL "off")
         # GNU ld retains this section through its referenced start and stop symbols.
         target_link_options(NFSHP2 PRIVATE "LINKER:-z,nostart-stop-gc" "LINKER:-z,start-stop-visibility=hidden")
         set_property(SOURCE src/nx/pgo.cpp APPEND PROPERTY COMPILE_DEFINITIONS HP2_PGO_GENERATE=1)
+        set_property(SOURCE src/nx/pgo.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+            HP2_PGO_TRAINING_TAG="${HP2_SWITCH_PGO_TRAINING_TAG}")
     else()
         file(GLOB hp2_profile_data "${CMAKE_BINARY_DIR}/profile-data/*.gcda")
         if(NOT hp2_profile_data)

@@ -3,6 +3,7 @@
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "indep/inc/NativePipelineCache.hpp"
+#include "src/CarShadowMath.hpp"
 #if defined(_M_X64) || defined(__SSE2__)
 #include <xmmintrin.h>
 #endif
@@ -2815,10 +2816,10 @@ void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
         command.orderingTexture=&texture;
         if(command.depthSorted)command.alphaGroup=++alphaGroups;
         output.push_back(command);
-        // Source VU0618 updates the base alpha, then0348/0350 submits
-        // that base packet. The separate0320 context reuses its ST/RGBA
-        // with the real SpecularFalloff texture and destination-alpha ALPHA58.
-        if(flags&0x40u) {
+        // Source VU0618 updates base alpha before the separate0320 highlight.
+        // Native Road highlights are omitted before sorting/draw preparation;
+        // base/mask alpha and the following environment reflection stay live.
+        if((flags&0x40u) && nativeSpecularMaterialEnabled(material->key)) {
             Require(state.specularFalloffTexture && state.specularFalloffTexture->pixels.Data(),
                 "Specular material has no authored SpecularFalloff texture");
             EcstasyDrawCommand specular=command;specular.kind=EcstasyDrawKind::SolidSpecularStrip;

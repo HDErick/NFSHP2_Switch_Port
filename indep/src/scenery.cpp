@@ -772,6 +772,10 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                     }
             }
             if (lod==3)return;
+            lod=nativeBillboardDetailLod(lod,pixels,near,
+                {{model.minimumPixels[0],model.minimumPixels[1],model.minimumPixels[2]}},
+                {{model.levels[0].solid!=nullptr,model.levels[1].solid!=nullptr,model.levels[2].solid!=nullptr}},
+                model.facade[0] || model.facade[1] || model.facade[2]);
             RenderDraw draw{&model.levels[lod],{},clip,(instance.flags&0x200u)!=0};
             if (instance.flags&0x200u)draw.matrix=storage.staticRenderFrames[index];
             else {

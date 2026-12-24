@@ -6,8 +6,15 @@ layout(location=3) in vec2 vertexLod;
 layout(location=4) in uint vertexGlyphBounds;
 layout(location=5) in vec3 vertexNormal;
 layout(std430,set=1,binding=0) readonly buffer NativeFrameData {
-    vec4 values[];
+    uvec4 words[];
 } frameData;
+// Integer metadata must remain integer through storage-buffer loads. Reinterpret
+// only actual float payloads; indices/flags never pass through floating point.
+bool nativeFrameRange(uint first,uint count) {
+    uint total=uint(frameData.words.length());
+    return first<=total && count<=total-first;
+}
+vec4 nativeFrameValue(uint index) { return uintBitsToFloat(frameData.words[index]); }
 layout(location=0) out vec3 uvq;
 layout(location=1) out vec4 color;
 layout(location=2) flat out vec2 lodParameters;
@@ -29,18 +36,18 @@ layout(push_constant) uniform NativeDrawParameters {
 // two original 1025-sample response tables. Three padding floats align each
 // table; they are never samples. Programmatic materials retain native pow.
 float nativeCoefficient(uint material,uint index) {
-    return frameData.values[material+index/4u][index%4u];
+    return nativeFrameValue(material+index/4u)[index%4u];
 }
 float nativeSpecularResponse(uint material,float base,bool alphaMaterial) {
     precise float limited=max(base,nativeCoefficient(material,2u));
-    if(frameData.values[material+4u].x!=0.0 && limited>=0.1 && limited<=1.0) {
+    if(nativeFrameValue(material+4u).x!=0.0 && limited>=0.1 && limited<=1.0) {
         precise float scaled=(limited-0.1)*(1024.0/0.9);
         uint index=min(uint(scaled),1023u);
         precise float fraction=scaled-float(index);
         uint first=material+5u+(alphaMaterial ? 257u:0u);
-        precise float lower=frameData.values[first+index/4u][index%4u];
+        precise float lower=nativeFrameValue(first+index/4u)[index%4u];
         uint next=index+1u;
-        precise float upper=frameData.values[first+next/4u][next%4u];
+        precise float upper=nativeFrameValue(first+next/4u)[next%4u];
         precise float value=lower+fraction*(upper-lower);
         return value;
     }
@@ -52,7 +59,7 @@ vec3 nativeReflection(uint shading,vec3 position,vec3 normal) {
     precise vec3 relative;
     precise float twiceDot=0.0;
     for(uint axis=0u;axis<3u;++axis) {
-        relative[axis]=position[axis]-frameData.values[shading+3u][axis];
+        relative[axis]=position[axis]-nativeFrameValue(shading+3u)[axis];
         twiceDot=twiceDot+relative[axis]*normal[axis];
         twiceDot=twiceDot+relative[axis]*normal[axis];
     }
@@ -84,21 +91,21 @@ vec4 nativeLitColor(uint shading,uint material,uint flags,vec3 position,
         for(uint light=0u;light<3u;++light) {
             precise float normalDot=0.0;
             for(uint axis=0u;axis<3u;++axis)
-                normalDot=normalDot+frameData.values[shading+4u+axis][light]*normal[axis];
+                normalDot=normalDot+nativeFrameValue(shading+4u+axis)[light]*normal[axis];
             diffuse[light]=max(normalDot,0.0);
             if(litSpecular) {
                 precise float reflectionDot=0.0;
                 for(uint axis=0u;axis<3u;++axis)
-                    reflectionDot=reflectionDot+frameData.values[shading+4u+axis][light]*reflection[axis];
+                    reflectionDot=reflectionDot+nativeFrameValue(shading+4u+axis)[light]*reflection[axis];
                 specular[light]=nativeSpecularResponse(material,reflectionDot,materialAlpha);
             }
         }
         for(uint axis=0u;axis<4u;++axis) {
-            precise float value=frameData.values[shading+12u][axis];
+            precise float value=nativeFrameValue(shading+12u)[axis];
             for(uint light=0u;light<3u;++light)
-                value=value+frameData.values[shading+13u+light][axis]*diffuse[light];
+                value=value+nativeFrameValue(shading+13u+light)[axis]*diffuse[light];
             for(uint light=0u;light<3u;++light)
-                value=value+frameData.values[shading+16u+light][axis]*specular[light];
+                value=value+nativeFrameValue(shading+16u+light)[axis]*specular[light];
             if(axis<3u) {
                 // Source 5-bit colors were divided by16 without rounding;
                 // multiplying by128 recovers the exact authored integer*8.
@@ -111,7 +118,7 @@ vec4 nativeLitColor(uint shading,uint material,uint flags,vec3 position,
     if((flags&64u)!=0u) {
         precise float reflectionDot=0.0;
         if(alphaSpecular)for(uint axis=0u;axis<3u;++axis)
-            reflectionDot=reflectionDot+frameData.values[shading+4u+axis].x*reflection[axis];
+            reflectionDot=reflectionDot+nativeFrameValue(shading+4u+axis).x*reflection[axis];
         precise float specularAlpha=alphaSpecular ? nativeSpecularResponse(material,reflectionDot,true):0.0;
         precise float alpha=nativeCoefficient(material,14u)+nativeCoefficient(material,15u)*specularAlpha;
         outputColor.a=float(int(clamp(alpha,0.0,255.0)))/128.0;
@@ -119,10 +126,13 @@ vec4 nativeLitColor(uint shading,uint material,uint flags,vec3 position,
     return outputColor;
 }
 void nativeShade(uint shading,vec3 position,vec3 normal,out vec3 shadedTexture,out vec4 shadedColor) {
-    uint flags=floatBitsToUint(frameData.values[shading].x);
-    uint mode=floatBitsToUint(frameData.values[shading].y);
-    uint material=floatBitsToUint(frameData.values[shading].z);
-    precise vec4 parameters=frameData.values[shading+1u];
+    uint flags=frameData.words[shading].x;
+    uint mode=frameData.words[shading].y;
+    uint material=frameData.words[shading].z;
+    if(((mode&1u)!=0u || (flags&192u)!=0u) && !nativeFrameRange(material,519u)) {
+        shadedTexture=vertexTexture;shadedColor=vertexColor;return;
+    }
+    precise vec4 parameters=nativeFrameValue(shading+1u);
     precise vec3 coordinates=vec3(vertexTexture.xy+parameters.yz,vertexTexture.z);
     precise vec4 result=vec4(vertexColor.rgb,parameters.x);
     if((mode&1u)!=0u) {
@@ -130,9 +140,9 @@ void nativeShade(uint shading,vec3 position,vec3 normal,out vec3 shadedTexture,o
         precise vec3 mapped;
         for(uint axis=0u;axis<3u;++axis) {
             precise float sign=axis==1u ? 1.0:-1.0;
-            mapped[axis]=(frameData.values[shading+8u][axis]*sign)*reflection.x;
-            mapped[axis]=mapped[axis]+(frameData.values[shading+9u][axis]*sign)*reflection.y;
-            mapped[axis]=mapped[axis]+(frameData.values[shading+10u][axis]*sign)*reflection.z;
+            mapped[axis]=(nativeFrameValue(shading+8u)[axis]*sign)*reflection.x;
+            mapped[axis]=mapped[axis]+(nativeFrameValue(shading+9u)[axis]*sign)*reflection.y;
+            mapped[axis]=mapped[axis]+(nativeFrameValue(shading+10u)[axis]*sign)*reflection.z;
         }
         precise float z=mapped.z+1.0;
         precise float squared=mapped.x*mapped.x+mapped.y*mapped.y;
@@ -168,16 +178,21 @@ void main() {
         // FirstInstance selects the immutable transform AND shading inputs;
         // no resident vertex is rewritten with a frame-local table offset.
         uint first=uint(gl_InstanceIndex);
-        modelToClip=mat4(frameData.values[first],frameData.values[first+1u],
-            frameData.values[first+2u],frameData.values[first+3u]);
-        clipMapping=frameData.values[first+4u];
-        textureQScale=frameData.values[first+5u].x;
-        shading=floatBitsToUint(frameData.values[first+5u].y);
+        if(!nativeFrameRange(first,6u)) {
+            gl_Position=vec4(2.0,2.0,2.0,1.0);uvq=vec3(0.0);color=vec4(0.0);
+            lodParameters=vec2(0.0);glyphBoundsIndex=0u;return;
+        }
+        modelToClip=mat4(nativeFrameValue(first),nativeFrameValue(first+1u),
+            nativeFrameValue(first+2u),nativeFrameValue(first+3u));
+        clipMapping=nativeFrameValue(first+4u);
+        textureQScale=nativeFrameValue(first+5u).x;
+        shading=frameData.words[first+5u].y;
     }
+    if(shading!=0u && !nativeFrameRange(shading,19u))shading=0u;
     precise vec4 localPosition=vertexPosition;
     if(shading!=0u) {
-        localPosition.xyz=vertexPosition.xyz+frameData.values[shading+2u].xyz;
-        localPosition.w=frameData.values[shading+2u].w;
+        localPosition.xyz=vertexPosition.xyz+nativeFrameValue(shading+2u).xyz;
+        localPosition.w=nativeFrameValue(shading+2u).w;
     }
     precise vec4 projected=modelToClip[0]*localPosition.x;
     projected=projected+modelToClip[1]*localPosition.y;
@@ -301,7 +316,7 @@ void main() {
     // Native filtering at a higher-resolution pixel center must not sample
     // the adjacent atlas cell, even for a completely transparent space.
     // Only original font producers supply bounds; world/bitmap UVs are intact.
-    if(glyphBoundsIndex!=0u) {
+    if(glyphBoundsIndex!=0u && glyphBoundsIndex<uint(glyphSampling.bounds.length())) {
         vec4 rectangle=glyphSampling.bounds[glyphBoundsIndex];
         uv=clamp(uv,rectangle.xy,rectangle.zw);
     }

@@ -2,7 +2,7 @@
 
 Install `build-nx/NFSHP2-Switch2.nro` into `sdmc:/switch/NFSHP2-Switch2/`.
 The diagnostic build has `[diagnostics]` in its homebrew-menu title and retains
-version 1.1, HDErick author metadata, the root icon and embedded controller glyphs.
+version 2.0, HDErick author metadata, the root icon and embedded controller glyphs.
 Its log is `sdmc:/switch/NFSHP2-Switch2/Saves/NFSHP2_log.txt`.
 The file is replaced at each boot, so copy it before starting another session.
 
@@ -20,6 +20,8 @@ The diagnostic change also fixes a missed reflection reduction: high-FPS mode
 now uses the Switch 1 round-robin camera schedule instead of the full-quality
 multi-face schedule. `native.quality` records the actual values on every cap or
 menu/driving transition. Other FPS settings retain the full Switch 2 profile.
+The forest optimization build also uses 0.75x projected pixels for existing
+billboard scenery LODs outside the protected near range, in reduced mode only.
 
 ## Records
 
@@ -68,6 +70,14 @@ Detailed CPU/GPU category probes sample one frame in 61 to avoid repeatedly
 selecting the same PAL/120Hz phase. GPU categories are timed in contiguous runs,
 with a fixed maximum of 512 segments. A truncated sample explicitly reports that
 its breakdown is incomplete; its full-frame GPU measurement remains available.
+Schema 2 adds independent begin/end timestamps for each render target. When
+`target_times_complete=1`, `main_ms`, `mirror_ms`, `remap_ms` and `native.target`
+remain complete even if `truncated=1` for the category breakdown. Category
+zeros in truncated samples still cannot rule out expensive later effects.
+`instanced_draws` and `scenery_instances` count hardware-instanced scenery draws
+and the instances handled by those draws. Ordinary direct presentation should
+remove the fullscreen color copy and reduce `presentation_copy_ms` to timestamp
+overhead; history-dependent RT/LT effects retain the offscreen copy path.
 Diagnostic-only categories do not prevent existing draw-batch merging.
 
 Five-second summaries and capped outlier records go through a bounded,

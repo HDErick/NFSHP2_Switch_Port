@@ -455,7 +455,7 @@ int main(int argc,char** argv)
         SwitchApplicationHost host(log,profile);
 #else
         SwitchApplicationHost host(log,profile,&log);
-        log<<"diagnostics.native schema=1 gpu_category_stride=61 max_gpu_segments=512 frame_budget_reference_uncapped_fps=120 "
+        log<<"diagnostics.native schema=2 gpu_category_stride=61 max_gpu_segments=512 independent_target_timestamps=1 frame_budget_reference_uncapped_fps=120 "
               "outlier_threshold_budget_multiplier=1.1 outlier_limit_per_window=16 gpu_times_from_completed_fence=1"<<std::endl;
 #endif
         hp2::ApplicationRuntime application(files,host,saves);

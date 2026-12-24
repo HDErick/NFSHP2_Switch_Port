@@ -11,6 +11,10 @@
 #include <stdexcept>
 #include <system_error>
 
+#ifndef HP2_PGO_TRAINING_TAG
+#define HP2_PGO_TRAINING_TAG ""
+#endif
+
 extern "C" {
 #include <gcov.h>
 extern const gcov_info* const __start_hp2_gcov_info[];
@@ -36,6 +40,17 @@ void WriteFilename(const char* name,void* context)
 }
 
 void* AllocateBytes(unsigned size,void*) {return std::malloc(size);}
+
+void WriteReceipt(const std::filesystem::path& directory,const char* name,const std::string& details) noexcept
+{
+    // Training status stays visible even when frame diagnostics are compiled
+    // out. The atomic .stream is authoritative if writing its receipt fails.
+    try {
+        if(auto* file=std::fopen((directory/name).c_str(),"wb")) {
+            std::fwrite(details.data(),1,details.size(),file);std::fclose(file);
+        }
+    } catch(...) {}
+}
 
 void WriteProfile(const std::filesystem::path& temporary,const std::filesystem::path& destination)
 {
@@ -69,7 +84,7 @@ void PgoSession::Checkpoint(bool force) noexcept
     if(!force && now<nextCheckpoint_)return;
     nextCheckpoint_=now+period;
     try {
-        const auto directory=saves_/"pgo";
+        const auto directory=saves_/"pgo"/HP2_PGO_TRAINING_TAG;
         std::filesystem::create_directories(directory);
         if(session_.empty())
             session_=std::to_string(std::time(nullptr))+"-"+std::to_string(armGetSystemTick());
@@ -77,8 +92,23 @@ void PgoSession::Checkpoint(bool force) noexcept
         const auto destination=directory/name;
         log_<<"pgo.checkpoint "<<destination.string()<<std::endl;
         WriteProfile(directory/(name+".tmp"),destination);
+        const std::string renderer=
+#ifdef HP2_ENABLE_DEKO3D
+#ifdef __SWITCH2__
+            "drako3d-switch2";
+#else
+            "deko3d-switch1";
+#endif
+#else
+            "vulkan";
+#endif
+        WriteReceipt(directory,"pgo.saved","stream="+name+"\nrenderer="+renderer+
+            "\ntraining_tag="+HP2_PGO_TRAINING_TAG+
+            "\ncompiler="+__VERSION__+"\nmode="+BuildMode()+"\nbytes="+
+            std::to_string(std::filesystem::file_size(destination))+"\n");
         log_<<"pgo.saved "<<destination.string()<<std::endl;
     } catch(const std::exception& error) {
+        WriteReceipt(saves_/"pgo"/HP2_PGO_TRAINING_TAG,"pgo.error",std::string(error.what())+"\n");
         log_<<"pgo.error "<<error.what()<<std::endl;
     }
 #else

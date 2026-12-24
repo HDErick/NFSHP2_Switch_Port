@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <array>
 
 namespace hp2 {
 struct NativeRenderSettings {
@@ -67,6 +68,20 @@ inline NativeSceneQuality nativeSceneQualityStorage=upstreamSceneQuality;
 #endif
 inline const NativeSceneQuality& nativeSceneQuality() noexcept {return nativeSceneQualityStorage;}
 inline bool nativeRoundRobinEnvironmentFaces() noexcept {return nativeSceneQuality().reducedOpponents;}
+inline std::size_t nativeBillboardDetailLod(std::size_t selected,std::int32_t pixels,bool near,
+    const std::array<std::int16_t,3>& thresholds,const std::array<bool,3>& available,
+    bool hasBillboard) noexcept {
+    // Billboard-capable scenery commonly includes trees. Prefer one existing
+    // coarser mesh at 75% projected pixels in the reduced profile, outside the
+    // protected near range. Never introduce a new visibility cutoff or hide
+    // a model because its optional LOD is missing.
+    if(!nativeSceneQuality().reducedOpponents || near || !hasBillboard || selected>=2)return selected;
+    const auto detailPixels=static_cast<std::int32_t>(static_cast<double>(pixels)*0.75);
+    if(detailPixels>=thresholds[selected])return selected;
+    for(auto lod=selected+1;lod<available.size();++lod)
+        if(available[lod] && detailPixels>=thresholds[lod])return lod;
+    return selected;
+}
 inline bool configureNativeFrameLimitQuality(int limit) noexcept {
 #ifdef __SWITCH2__
     const bool reduced=limit==120 || limit==0;
@@ -82,6 +97,16 @@ inline bool configureNativeFrameLimitQuality(int limit) noexcept {
 }
 
 inline constexpr std::uint32_t nativeGpuSceneryClipMaximumStrips=512;
+
+// The shared Road material's extra highlight produces bright rectangles at
+// puddles and tunnel transitions. Preserve base/mask draws and car highlights.
+inline constexpr bool nativeSpecularMaterialEnabled(std::uint32_t materialKey) noexcept {
+#ifdef HP2_ENABLE_DEKO3D
+    return materialKey!=0x001c3745u;
+#else
+    (void)materialKey;return true;
+#endif
+}
 
 } // namespace hp2
 #endif

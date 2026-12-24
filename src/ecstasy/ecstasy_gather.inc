@@ -30,6 +30,11 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
     profile.shadowGatherSamples=sampleShadowGather ? 1u:0u;
     profile.shadowGatherMilliseconds={};
     const auto nativeWorkers=NativeSceneEffectiveHardwareConcurrency();
+#ifdef HP2_ENABLE_DEKO3D
+    const auto sampledSubmission=nextSubmission+(frameRecording ? 0u:1u);
+#else
+    const auto sampledSubmission=nextSubmission;
+#endif
     const auto validateStarted=Clock::now();
     residentGeometry.ValidateSources(frame.Commands(),frame.SceneryRunStrips(),nativeWorkers);
     sceneryRunFallbacks.clear();
@@ -186,6 +191,16 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         batch.viewport.minDepth=lastDepthRange[0];batch.viewport.maxDepth=lastDepthRange[1];
     };
     std::array<const EcstasyDrawInstance*,1024> validatedSceneryInstances{};
+    const auto validateProjection=[&](const EcstasyDrawCommand& draw) {
+        const auto identity=reinterpret_cast<std::uintptr_t>(draw.instance);
+        auto& validated=validatedSceneryInstances[((identity>>4)^(identity>>12))&
+            (validatedSceneryInstances.size()-1)];
+        if(!draw.instance || validated!=draw.instance) {
+            Require(std::all_of(draw.LocalToClip().begin(),draw.LocalToClip().end(),
+                [](float value){return std::isfinite(value);}),"Native solid projection matrix is nonfinite");
+            validated=draw.instance;
+        }
+    };
     const auto prepareSceneryPacket=[&](const EcstasyDrawCommand& draw,
         const EditorMarkerSolidGeometry::Strip* runStrip,const VkDrawBatch* runTemplate,VkDrawBatch* saveTemplate) {
         if(draw.kind!=EcstasyDrawKind::SolidStrip || !draw.instance || !runStrip ||
@@ -210,14 +225,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         if(draw.drawFlags&0xc0u)
             Require(draw.LightContext() && draw.lightMaterial && strip.normals.size()==count,
                 "Lit strip lacks its source context, material or signed normal payload");
-        const auto identity=reinterpret_cast<std::uintptr_t>(draw.instance);
-        auto& validated=validatedSceneryInstances[((identity>>4)^(identity>>12))&
-            (validatedSceneryInstances.size()-1)];
-        if(validated!=draw.instance) {
-            Require(std::all_of(draw.LocalToClip().begin(),draw.LocalToClip().end(),
-                [](float value){return std::isfinite(value);}),"Native solid projection matrix is nonfinite");
-            validated=draw.instance;
-        }
+        validateProjection(draw);
         VkSolidStripJob job;job.draw=&draw;job.strip=runStrip;
         job.lod={{draw.textureQScale,static_cast<std::uint8_t>(strip.autoK)*0.0625f}};
         job.lineTopology=(draw.nativeRenderEggState&EcstasyRenderEggWireframe)!=0;
@@ -256,7 +264,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         batch.nativeClipMapping={{static_cast<float>(raster.clipScale[0]),static_cast<float>(raster.clipScale[1]),
             static_cast<float>(raster.clipOffset[0]),static_cast<float>(raster.clipOffset[1])}};
         batch.nativeTextureQScale=draw.textureQScale;
-        batch.nativeShadingIndex=runTemplate ? runTemplate->nativeShadingIndex:nativeFrameShading.Capture(job,gatheredGlyphBounds);
+        batch.nativeShadingIndex=runTemplate ? runTemplate->nativeShadingIndex:nativeFrameShading.CaptureImmutable(job,gatheredGlyphBounds);
         if(saveTemplate)*saveTemplate=batch;
         Require(residentFrameIndices+resident->indexCount<=UINT32_MAX,
             "Native resident frame index count exceeds32-bit draw range");
@@ -274,7 +282,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
         if(batch.count)appendBatch(batch);
         return true;
     };
-    const bool sampleCategories=platform::nativeDiagnosticsEnabled && nextSubmission%32u==0;
+    const bool sampleCategories=platform::nativeDiagnosticsEnabled && sampledSubmission%32u==0;
     if(sampleCategories)++profile.gatherCategorySamples;
     NativeGatherCategoryTimer categoryTimer(sampleCategories ? &profile:nullptr);
     const auto& sourceCommands=frame.Commands();
@@ -549,6 +557,13 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
             }
         }
         Require(batch.textureFunction>=0 && batch.textureFunction<=3,"Invalid authored GS texture function");
+        if constexpr(hp2::nativeCarSunShadowUsesVertexFade)if(draw.carShadow==EcstasyCarShadow::Sun) {
+            // Car capture supplies black RGB and centre/inner/zero-edge alpha.
+            // Interpolate that fade directly, without sampling the stepped
+            // gradient texture or writing an invisible feather into scene Z.
+            batch.untextured=true;batch.textureFunction=0;batch.alphaTest=0;
+            batch.blend=0x01000100u;batch.blendConstant=0.0f;batch.depthWrite=false;
+        }
         const auto& raster=rasterFor(*draw.target,destination);
         const auto displayWidth=raster.displayWidth,displayHeight=raster.displayHeight;
         const auto outputWidth=raster.outputWidth,outputHeight=raster.outputHeight;
@@ -663,8 +678,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
             Require(std::isfinite(draw.textureQScale),"Native solid texture Q scale is nonfinite");
             batch.nativeTextureQScale=draw.textureQScale;
             batch.nativeLocalToClip=draw.LocalToClip();
-            Require(std::all_of(batch.nativeLocalToClip.begin(),batch.nativeLocalToClip.end(),
-                [](float v){return std::isfinite(v);}),"Native solid projection matrix is nonfinite");
+            validateProjection(draw);
             batch.nativeClipMapping={{static_cast<float>(clipScale[0]),static_cast<float>(clipScale[1]),
                 static_cast<float>(clipOffset[0]),static_cast<float>(clipOffset[1])}};
             Require(draw.strip!=nullptr,"Vulkan solid draw has no actual strip");const auto& strip=*draw.strip;
@@ -698,7 +712,7 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
             job.scroll={{scroll[0],scroll[1]}};job.lod=textureLod;
             job.glyphBoundsIndex=glyphBoundsIndex;job.reflection=reflection;job.targetSample=targetSample;
             job.lineTopology=batch.wireframe;
-            batch.nativeShadingIndex=nativeFrameShading.Capture(job,gatheredGlyphBounds);
+            batch.nativeShadingIndex=nativeFrameShading.CaptureImmutable(job,gatheredGlyphBounds);
             bool prepare=false;auto* resident=residentGeometry.Acquire(job,prepare);
             VkSolidTopology topology;
             if(!resident) {
@@ -836,7 +850,13 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
     const auto indicesStarted=Clock::now();
     profile.gatherVertexJobsMilliseconds+=
         std::chrono::duration<double,std::milli>(indicesStarted-finishStarted).count();
+#ifdef HP2_ENABLE_DEKO3D
+    NativeDkCoalesceTargets(batches,gatheredResidentIndexSpans,targetBatchScratch,targetSpanScratch);
+#endif
     ResolveNativeResidentIndices(residentIndexCache,gatheredResidentIndexSpans,elementIndices,batches);
+#ifdef HP2_ENABLE_DEKO3D
+    NativeDkInstanceScenery(batches,gatheredGlyphBounds);
+#endif
     profile.gatherIndicesMilliseconds+=std::chrono::duration<double,std::milli>(Clock::now()-indicesStarted).count();
     profile.gatherFinishMilliseconds+=std::chrono::duration<double,std::milli>(Clock::now()-finishStarted).count();
 }

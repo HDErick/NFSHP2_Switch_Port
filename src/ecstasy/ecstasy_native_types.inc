@@ -194,9 +194,26 @@ class VkNativeFrameShading {
 public:
     void Clear() {
         materials_.clear();recordCount_=0;lastIndex_=0;
+        for(auto& input:immutableInputs_)input.valid=false;
         std::fill(records_.begin(),records_.end(),RecordSlot{});
         for(auto& input:inputs_)input.valid=false;
         lastInput_=inputs_.size();
+    }
+    std::uint32_t CaptureImmutable(const VkSolidStripJob& job,std::vector<std::array<float,4>>& data) {
+        // Gather alone uses this cache: its sealed lighting snapshots and
+        // materials cannot mutate. Other callers retain Capture's byte checks.
+        const auto& draw=*job.draw;
+        const auto bits=[](float value) {std::uint32_t result;std::memcpy(&result,&value,sizeof(result));return result;};
+        const bool lighting=job.reflection || (draw.drawFlags&0xc0u);
+        const std::array<std::uintptr_t,7> key{{lighting ? reinterpret_cast<std::uintptr_t>(draw.LightContext()):0u,
+            lighting ? reinterpret_cast<std::uintptr_t>(draw.lightMaterial):0u,draw.drawFlags,
+            static_cast<std::uintptr_t>(job.reflection)|(static_cast<std::uintptr_t>(job.targetSample)<<1),
+            bits(draw.alphaScale),bits(job.scroll[0]),bits(job.scroll[1])}};
+        std::uintptr_t hash=1469598103934665603ull;
+        for(const auto word:key)hash=(hash^word)*1099511628211ull;
+        auto& cached=immutableInputs_[(hash^(hash>>32))&(immutableInputs_.size()-1)];
+        if(cached.valid && cached.key==key)return cached.index;
+        const auto index=Capture(job,data);cached={key,index,true};return index;
     }
     std::uint32_t Capture(const VkSolidStripJob& job,std::vector<std::array<float,4>>& data) {
         const auto& draw=*job.draw;
@@ -272,6 +289,8 @@ public:
         lastKey_=key;lastIndex_=first;return remember(first);
     }
 private:
+    struct ImmutableInput {std::array<std::uintptr_t,7> key{};std::uint32_t index{};bool valid{};};
+    std::array<ImmutableInput,512> immutableInputs_{};
     std::size_t InputSlot(const VkSolidStripJob& job,std::uint32_t mode) const noexcept {
         const auto& draw=*job.draw;
         const auto bits=[](float value) {std::uint32_t result;std::memcpy(&result,&value,sizeof(result));return result;};
@@ -658,13 +677,19 @@ public:
             entries_.clear();lookup_.clear();free_.clear();
             if(capacity_)free_.emplace(0,capacity_);
         }
-        gather_=gather;active_.clear();
+        gather_=gather;active_.clear();singles_={};
         while(!entries_.empty() && gather_-entries_.front().lastGather>600)Evict(entries_.begin());
     }
     VkResidentIndexEntry* Acquire(const std::vector<const VkResidentGeometryEntry*>& spans,
         std::uint32_t first,std::uint32_t count)
     {
         Require(first<=spans.size() && count<=spans.size()-first,"Resident index spans exceed their frame owner");
+        Single* single=count==1 ? &singles_[spans[first]->indexToken&(singles_.size()-1)]:nullptr;
+        if(single && single->entry && single->token==spans[first]->indexToken)return single->entry;
+        const auto remember=[&](VkResidentIndexEntry* entry) {
+            if(single)*single={spans[first]->indexToken,entry};
+            return entry;
+        };
         std::uint64_t hash=1469598103934665603ull;std::uint64_t indices=0;
         for(std::size_t at=first;at<static_cast<std::size_t>(first)+count;++at) {
             const auto& span=*spans[at];indices+=span.indexCount;
@@ -679,7 +704,7 @@ public:
             for(std::size_t at=0;at<count;++at)
                 if(entry->tokens[at]!=spans[first+at]->indexToken) {equal=false;break;}
             if(!equal)continue;
-            Touch(entry);return &*entry;
+            Touch(entry);return remember(&*entry);
         }
         const auto needed=(static_cast<std::uint32_t>(indices)+63u)&~std::uint32_t(63);
         auto range=Find(needed);
@@ -705,13 +730,15 @@ public:
             }
         }
         free_.erase(range);Touch(entry);
-        return &*entry;
+        return remember(&*entry);
     }
     void InvalidateUploads() {for(auto& entry:entries_)entry.uploaded=false;}
     void PublishUploads(const std::vector<VkResidentIndexEntry*>& entries) {
         for(auto* entry:entries)entry->uploaded=true;
     }
 private:
+    struct Single {std::uint64_t token{};VkResidentIndexEntry* entry{};};
+    std::array<Single,1024> singles_{};
     using Entries=std::list<VkResidentIndexEntry>;
     using Ranges=std::map<std::uint32_t,std::uint32_t>;
     Ranges::iterator Find(std::uint32_t count) {
@@ -1020,7 +1047,7 @@ struct VkDrawBatch {
     // source vertex on the CPU. GPU push constants affect draw continuity:
     // different instances must never merge even with identical materials.
     bool nativeGpuPosition{},nativeIndirectTransform{};
-    std::uint32_t nativeTransformIndex{},nativeShadingIndex{};
+    std::uint32_t nativeTransformIndex{},nativeShadingIndex{},nativeInstanceCount{1};
     float nativeTextureQScale{};
     std::array<float,16> nativeLocalToClip{};
     std::array<float,4> nativeClipMapping{{1.0f,1.0f,0.0f,0.0f}};

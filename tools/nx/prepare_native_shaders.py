@@ -8,9 +8,12 @@ from pathlib import Path
 import re
 import subprocess
 
-def convert(source,fragment):
+def convert(source,fragment,frame_texture=False):
     source=re.sub(r'set=\d+,','',source)
     source=source.replace('gl_InstanceIndex','gl_InstanceID')
+    if not fragment:
+        source=source.replace('uint first=uint(gl_InstanceID);',
+            'uint first=native.nativeShadingIndex+uint(gl_InstanceID)*6u;')
     source=source.replace('layout(push_constant)','layout(std140,binding=0)')
     if not fragment:
         # Vulkan's positive-height viewport maps clip -Y to the top. Both
@@ -33,6 +36,24 @@ def convert(source,fragment):
         for name,field in names.items():
             source=re.sub(r'layout\(constant_id=\d+\) const int '+name+r'=\d+;',
                 '#define '+name+' draw.'+field,source)
+    if frame_texture:
+        # Maxwell workaround under investigation: preserve every uint/float
+        # bit in one RGBA32_UINT view, but use texture-buffer fetch instructions
+        # instead of the compiler's global storage-buffer address calculations.
+        if fragment:
+            declaration=r'layout\(std430,binding=0\) readonly buffer GlyphSampling \{\s*vec4 bounds\[\];\s*\} glyphSampling;'
+            source,count=re.subn(declaration,'layout(binding=3) uniform usamplerBuffer nativeFrameTexture;',source)
+            source=source.replace('glyphSampling.bounds.length()','textureSize(nativeFrameTexture)')
+            source=re.sub(r'glyphSampling\.bounds\[([^\[\]]+)\]',
+                r'uintBitsToFloat(texelFetch(nativeFrameTexture,int(\1)))',source)
+        else:
+            declaration=r'layout\(std430,binding=0\) readonly buffer NativeFrameData \{\s*uvec4 words\[\];\s*\} frameData;'
+            source,count=re.subn(declaration,'layout(binding=0) uniform usamplerBuffer nativeFrameTexture;',source)
+            source=source.replace('frameData.words.length()','textureSize(nativeFrameTexture)')
+            source=re.sub(r'frameData\.words\[([^\[\]]+)\]',
+                r'texelFetch(nativeFrameTexture,int(\1))',source)
+        if count!=1 or 'frameData.words' in source or 'glyphSampling.bounds' in source:
+            raise RuntimeError('Native frame texture conversion boundary changed')
     return source
 
 # Selection order must match NativeDkFragmentVariant. Rare modes retain the
@@ -51,6 +72,7 @@ def main():
     parser.add_argument('--source',required=True)
     parser.add_argument('--output',required=True)
     parser.add_argument('--uam')
+    parser.add_argument('--frame-texture',action='store_true')
     args=parser.parse_args()
     canonical=Path(args.source).read_text()
     output=Path(args.output);output.mkdir(parents=True,exist_ok=True)
@@ -69,7 +91,7 @@ def main():
     for stage,name in [('vert','Vertex'),('frag','Fragment')]:
         match=re.search('vulkan'+name+r'GLSL\[\]=R"glsl\((.*?)\)glsl";',canonical,re.S)
         if not match:raise RuntimeError('Missing '+stage+' shader')
-        sources[stage]=convert(match.group(1),stage=='frag')
+        sources[stage]=convert(match.group(1),stage=='frag',args.frame_texture)
         emit(stage,'dk'+name,'native.'+stage,sources[stage])
     for index,variant in enumerate(FRAGMENT_VARIANTS):
         emit('frag','dkFragment'+str(index),'native.frag.'+str(index),specialize(sources['frag'],*variant))

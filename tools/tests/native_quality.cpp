@@ -4,6 +4,16 @@
 int main() {
     using namespace hp2;
     configureNativeRenderSettings({});
+    // Both native consoles omit Road's extra highlight; the generic backend
+    // retains it. Unbound/programmatic and non-road vehicle materials survive.
+#ifdef HP2_ENABLE_DEKO3D
+    assert(!nativeSpecularMaterialEnabled(0x001c3745u));
+#else
+    assert(nativeSpecularMaterialEnabled(0x001c3745u));
+#endif
+    assert(nativeSpecularMaterialEnabled(0));
+    assert(nativeSpecularMaterialEnabled(0x2c420d64u));
+
     // Main and mirror scenery reductions cannot bring the car's four-pixel
     // rejection threshold closer. Both players keep at least the retail range.
     for(int view : {1,2,3})assert(nativeVehicleVisibilityDistanceScale(view)==1.0f);
@@ -53,6 +63,19 @@ int main() {
     assert(nativeRoundRobinEnvironmentFaces());
 #endif
     const auto savedDistance=nativeRenderSettingsStorage;
+    const auto savedQuality=nativeSceneQualityStorage;
+    const std::array<std::int16_t,3> thresholds{{100,40,10}};
+    const std::array<bool,3> allLods{{true,true,true}};
+    nativeSceneQualityStorage=switchSceneQuality;
+    assert(nativeBillboardDetailLod(0,110,false,thresholds,allLods,true)==1);
+    assert(nativeBillboardDetailLod(0,110,true,thresholds,allLods,true)==0);
+    assert(nativeBillboardDetailLod(0,110,false,thresholds,allLods,false)==0);
+    assert(nativeBillboardDetailLod(0,110,false,thresholds,{{true,false,false}},true)==0);
+    assert(nativeBillboardDetailLod(2,10,false,thresholds,allLods,true)==2);
+    assert(nativeBillboardDetailLod(3,1,false,thresholds,allLods,true)==3);
+    nativeSceneQualityStorage=upstreamSceneQuality;
+    assert(nativeBillboardDetailLod(0,110,false,thresholds,allLods,true)==0);
+    nativeSceneQualityStorage=savedQuality;
     nativeRenderSettingsStorage={0.3f,0.5f};
     for(int view : {1,2,3})assert(nativeVehicleVisibilityDistanceScale(view)==1.0f);
     assert(nativeViewDistanceScale(1)==0.3f && nativeViewDistanceScale(3)==0.5f);

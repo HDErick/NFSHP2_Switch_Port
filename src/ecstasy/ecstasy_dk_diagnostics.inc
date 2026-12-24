@@ -7,6 +7,7 @@ void EcstasyVulkanDevice::Storage::DiagnosticStart()
     // Prime interval avoids repeatedly sampling one phase of a PAL/120Hz cycle.
     d.cpuSample=nextSubmission%61u==17u;
     diagnosticSegmentCount=diagnosticStampCount=0;
+    diagnosticTargetMask=0;
     diagnosticGpuActive=d.cpuSample;diagnosticGpuTruncated=false;
     diagnosticCpuActive=false;diagnosticCpuCategory=nativeRenderCategoryCount;diagnosticCpuTarget=-1;
     DiagnosticCategory(NativeRenderCategory::Setup);
@@ -60,13 +61,20 @@ void EcstasyVulkanDevice::Storage::DiagnosticCollect()
     completedDiagnostic.completedDetailFrame=nextSubmission;
     completedDiagnostic.gpuDetailSceneMs=completedGpuMilliseconds;
     completedDiagnostic.gpuDetailAvailable=true;completedDiagnostic.gpuDetailTruncated=diagnosticGpuTruncated;
+    completedDiagnostic.gpuTargetTimesComplete=true;
     for(std::size_t i=0;i<diagnosticSegmentCount;++i) {
         const auto& segment=diagnosticSegments[i];
         const auto begin=reports[(4u+segment.begin)*4u+1u],end=reports[(4u+segment.end)*4u+1u];
         if(end<begin) {completedDiagnostic.gpuDetailAvailable=false;continue;}
         const auto ms=static_cast<double>(dkTimestampToNs(end-begin))/1'000'000.0;
         completedDiagnostic.gpuCategoryMs.at(segment.category)+=ms;
-        if(segment.target>=0)completedDiagnostic.gpuTargetMs.at(segment.target)+=ms;
+    }
+    // Independent pass markers survive category-segment truncation in forests.
+    // Dependencies finish before the parent pass begins, so no double counting.
+    for(std::size_t id=0;id<completedDiagnostic.gpuTargetMs.size();++id)if(diagnosticTargetMask&(1u<<id)) {
+        const auto begin=reports[(DkTargetStampBase+id*2)*4+1],end=reports[(DkTargetStampBase+id*2+1)*4+1];
+        if(end<begin) {completedDiagnostic.gpuTargetTimesComplete=false;continue;}
+        completedDiagnostic.gpuTargetMs[id]=static_cast<double>(dkTimestampToNs(end-begin))/1'000'000.0;
     }
 }
 void EcstasyVulkanDevice::Storage::DiagnosticMemory()

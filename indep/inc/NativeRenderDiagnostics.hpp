@@ -24,9 +24,10 @@ struct NativeRenderDiagnosticFrame {
     double cpuAcquireMs{},cpuPresentMs{},cpuQueueMs{},cpuPlanMs{},cpuTargetsMs{},cpuTraceMs{};
     std::uint64_t copies{},copyBytes{},uploadBytes{},flushBytes{},flushCalls{},allocations{},allocationBytes{};
     std::uint64_t indexedDraws{},residentDraws{},textureCount{},memoryBytes{},readbackRequests{},readbackBytes{};
+    std::uint64_t instancedDraws{},sceneryInstances{};
     std::uint64_t completedDetailFrame{};
     double gpuPresentationMs{},gpuDetailSceneMs{};
-    bool enabled{},cpuSample{},gpuDetailAvailable{},gpuDetailTruncated{},memorySample{};
+    bool enabled{},cpuSample{},gpuDetailAvailable{},gpuDetailTruncated{},gpuTargetTimesComplete{},memorySample{};
 };
 
 // Fixed storage: no frame-loop allocations. Quantiles are approximate upper

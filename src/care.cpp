@@ -1,5 +1,6 @@
 #include "indep/inc/CarInfo.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
+#include "CarShadowMath.hpp"
 
 #include "bware/inc/bWare.hpp"
 #include "indep/inc/Ecstasy.hpp"
@@ -1066,18 +1067,22 @@ std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematic
     auto hull=carShadowHull(projected);
     constexpr float lift=0.05999999865889549f;
     const float referenceHeight=center[2]+lift;
-    CarShadowPoints<64> grounded;
+    CarShadowPoints<64> grounded,groundNormals;
     for(auto point:hull) {
-        point[2]=referenceHeight;bool found=false;
-        point[2]=terrainSurfaceElevation(terrain,point.data(),nullptr,nullptr,&found)+lift;
+        point[2]=referenceHeight;bool found=false;CarShadowPoint pointNormal{};
+        point[2]=terrainSurfaceElevation(terrain,point.data(),nullptr,pointNormal.data(),&found)+lift;
         const float separation=((point[0]-center[0])*normal[0]+(point[1]-center[1])*normal[1])+
             (point[2]-center[2])*normal[2];
         if(found && std::fabs(point[2]-referenceHeight)<=4.0f && std::fabs(separation)<1.5f) {
-            grounded.push_back(point);
+            grounded.push_back(point);pointNormal[3]=0.0f;groundNormals.push_back(pointNormal);
         }
     }
     const auto smooth=carShadowSmooth(grounded);const auto count=smooth.size();
     if(count<3)return 0;
+    // Smooth the already sampled normals with the same weights as the hull.
+    // This adds no terrain queries and keeps each expanded edge on its local
+    // road plane instead of creating a horizontal skirt through the road.
+    const auto smoothNormals=carShadowSmooth(groundNormals);
     for(std::size_t axis=0;axis<4;++axis)center[axis]=(smooth[0][axis]+smooth[count/2][axis])*0.5f;
     float alpha=90.0f,feather=1.100000023841858f;
     const float intensity=lighting.sunlightIntensity;
@@ -1088,19 +1093,23 @@ std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematic
     }
     if(lod==2)alpha*=std::clamp((static_cast<float>(pixels)-20.0f)/(45.0f-20.0f),0.0f,1.0f);
     const auto alphaByte=std::min(convertFloatToInt32(alpha),255);
+    if constexpr(hp2::nativeCarSunShadowUsesVertexFade)if(alphaByte<=0)return 0;
     const auto color=0x00808080u|(static_cast<std::uint32_t>(alphaByte)<<24);
-    const auto vertex=[&](const CarShadowPoint& point,float u) {
+    const auto fadeColors=hp2::nativeCarSunShadowUsesVertexFade ?
+        hp2::carSunShadowFadeColors(static_cast<std::uint32_t>(std::clamp(alphaByte,0,255))):
+        std::array<std::uint32_t,3>{{color,color,color}};
+    const auto vertex=[&](const CarShadowPoint& point,float u,std::uint32_t vertexColor) {
         hp2::frontend::FlailerPolyVertex v;std::copy(point.begin(),point.begin()+3,v.position.begin());
-        v.textureCoordinate={u,0.0f,1.0f};v.color=color;return v;
+        v.textureCoordinate={u,0.0f,1.0f};v.color=vertexColor;return v;
     };
     constexpr float edgeU=0.1550000011920929f;std::size_t submitted=0;
     for(std::size_t i=0;i+1<(count&~std::size_t{1});i+=2) {
-        frame.RenderWorldStrip({vertex(smooth[i],edgeU),vertex(center,0.0f),
-            vertex(smooth[i+1],edgeU),vertex(smooth[(i+2)%count],edgeU)},
+        frame.RenderWorldStrip({vertex(smooth[i],edgeU,fadeColors[1]),vertex(center,0.0f,fadeColors[0]),
+            vertex(smooth[i+1],edgeU,fadeColors[1]),vertex(smooth[(i+2)%count],edgeU,fadeColors[1])},
             *texture,eMathIdentityMatrix,view,hp2::EcstasyCarShadow::Sun);++submitted;
     }
     if(count&1u) {
-        frame.RenderWorldStrip({vertex(smooth.back(),edgeU),vertex(center,0.0f),vertex(smooth.front(),edgeU)},
+        frame.RenderWorldStrip({vertex(smooth.back(),edgeU,fadeColors[1]),vertex(center,0.0f,fadeColors[0]),vertex(smooth.front(),edgeU,fadeColors[1])},
             *texture,eMathIdentityMatrix,view,hp2::EcstasyCarShadow::Sun);++submitted;
     }
     const auto third=count/3;
@@ -1109,9 +1118,9 @@ std::size_t renderCarSunShadow(CarAppearance& render,Car* car,const CarCinematic
         const auto begin=group*third,end=group==2 ? count:begin+third;
         strip.clear();
         for(std::size_t i=begin;i<=end;++i) {
-            const auto& point=smooth[i%count];auto outer=point;
-            outer[0]=feather*(point[0]-center[0])+center[0];outer[1]=feather*(point[1]-center[1])+center[1];
-            strip.push_back(vertex(point,edgeU));strip.push_back(vertex(outer,1.0f));
+            const auto& point=smooth[i%count];
+            const auto outer=hp2::featherCarShadowPoint(point,center,smoothNormals[i%count],feather);
+            strip.push_back(vertex(point,edgeU,fadeColors[1]));strip.push_back(vertex(outer,1.0f,fadeColors[2]));
         }
         frame.RenderWorldStrip(strip,*texture,eMathIdentityMatrix,view,hp2::EcstasyCarShadow::Sun);++submitted;
     }
@@ -1363,7 +1372,14 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
         CarShadowTerrain shadowTerrain(terrain);
         using Clock=std::chrono::steady_clock;
         const auto sunStarted=Clock::now();
-        if(!reducedDetail)submitted+=renderCarSunShadow(render,car,view,frame,transform,bodyLighting,frontend,shadowLod,visibilityPixels,
+        // Controlled comparison: the contact shadow below is still rendered.
+        // Normal builds retain the complete sun-shadow pass.
+#ifdef HP2_NATIVE_OMIT_SUN_SHADOW
+        constexpr bool sunShadowEnabled=false;
+#else
+        constexpr bool sunShadowEnabled=true;
+#endif
+        if(sunShadowEnabled && !reducedDetail)submitted+=renderCarSunShadow(render,car,view,frame,transform,bodyLighting,frontend,shadowLod,visibilityPixels,
             shadowTerrain);
         const auto roadStarted=Clock::now();
         submitted+=renderCarRoadShadow(render,car,view,frame,transform,&bodyLighting,frontend,shadowTerrain);

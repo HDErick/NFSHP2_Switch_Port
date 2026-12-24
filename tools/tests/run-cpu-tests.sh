@@ -7,6 +7,8 @@ mkdir -p "$output"
 common=(-std=c++17 -O2 -ffp-contract=off -pthread -I.)
 "$compiler" "${common[@]}" tools/tests/native_dk_policy.cpp -o "$output/native-dk-policy.exe"
 "$output/native-dk-policy.exe"
+"$compiler" "${common[@]}" tools/tests/car_shadow_math.cpp -o "$output/car-shadow-math.exe"
+"$output/car-shadow-math.exe"
 "$compiler" "${common[@]}" tools/tests/native_diagnostics.cpp -o "$output/native-diagnostics.exe"
 "$output/native-diagnostics.exe"
 "$compiler" "${common[@]}" tools/tests/async_worker.cpp -o "$output/async-worker.exe"
