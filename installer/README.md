@@ -23,6 +23,8 @@ directory, run `python installer/package.py <release-dir> <site-dir> <version>`,
 and serve the resulting site over localhost, for example with
 `python -m http.server 8000 --directory <site-dir>`. Do not commit the output.
 Run `node --test installer/tests/*.test.mjs` for the parser/release/ZIP checks.
+Run `python3 -m unittest discover -s installer/tests -p "test_*.py"` for release
+packaging checks, including legacy and native Deko3D/Drako3D console titles.
 
 The ZIP64 writer and streaming-download helper are adapted from
 [OpenBLOPS-NX](https://github.com/HDErick/OpenBLOPS-NX), under GPL-3.0; see the

@@ -22,7 +22,10 @@ for filename in ("NFSHP2-Switch.nro", "NFSHP2-Switch2.nro"):
     nacp = payload[assets + nacp_offset:assets + nacp_offset + nacp_size]
     if len(nacp) < 0x3070 or nacp[0x200:0x300].split(b"\0")[0] != b"HDErick":
         raise SystemExit(f"Unexpected NRO author: {filename}")
-    if filename.endswith("Switch2.nro") != (b"Switch 2" in nacp[:0x200]):
+    title = nacp[:0x200].split(b"\0", 1)[0]
+    # Legacy builds identify Switch 2 directly; native builds name Drako3D.
+    switch2_title = b"Switch 2" in title or b"Drako3D" in title
+    if filename.endswith("Switch2.nro") != switch2_title:
         raise SystemExit(f"Wrong console metadata: {filename}")
     builds[filename] = {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
     shutil.copyfile(source / filename, output / "release" / filename)

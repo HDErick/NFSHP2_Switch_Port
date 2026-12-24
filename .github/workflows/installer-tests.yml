@@ -18,6 +18,8 @@ jobs:
         with:
           node-version: '24'
       - run: node --test installer/tests/*.test.mjs
+      - name: Check release packaging and console metadata
+        run: python3 -m unittest discover -s installer/tests -p "test_*.py"
       - name: Check CPU rendering, collision helpers, async decoding and quality policies
         run: bash tools/tests/run-cpu-tests.sh
       - name: Check native shader adaptation and variants

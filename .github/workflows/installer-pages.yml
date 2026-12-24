@@ -40,6 +40,8 @@ jobs:
           node-version: '24'
       - name: Check installer
         run: node --test installer/tests/*.test.mjs
+      - name: Check release packaging and console metadata
+        run: python3 -m unittest discover -s installer/tests -p "test_*.py"
       - uses: actions/configure-pages@v5
       - name: Package the latest release's loose NROs
         env:
